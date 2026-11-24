@@ -15,7 +15,7 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "1" })
 ---------------------
 
 local terminal = "ghostty"
-local file_manager = "thunar"
+local file_manager = "luciole" -- thunar stays installed as the fallback
 local tui_file_manager = "yazi"
 local editor = "emacsclient -nc"
 local browser = "chromium-browser"
@@ -223,14 +223,13 @@ hl.bind(mainMod .. " + SHIFT + G", hl.dsp.group.next())
 hl.bind(mainMod .. " + CTRL + L", hl.dsp.exec_cmd([[bash -c 'W=$(hyprctl -j activeworkspace | jq -r .id); L=$(hyprctl -j activeworkspace | jq -r .tiledLayout); if [ "$L" = monocle ]; then N=master; else N=monocle; fi; hyprctl eval "hl.workspace_rule({ workspace = \"$W\", layout = \"$N\" })" && notify-send -t 1500 "Layout" "Workspace $W → $N"']]))
 
 -- Move active workspace to a specific monitor
-hl.bind(mainMod .. " + CTRL + 0", hl.dsp.workspace.move({ monitor = 0 }))
-hl.bind(mainMod .. " + CTRL + 1", hl.dsp.workspace.move({ monitor = 1 }))
--- Office vertical ultrawide, by description: its numeric ID depends on what
--- else is plugged in (eDP-1 keeps ID 0 even while disabled).
--- Office ultrawide (portrait). Matched by hardware description because it
--- shares HDMI-A-1 with the home OLED. This is only the workspace-move target;
--- the layout comes from hyprmoncfg's "office" profile (laptop off, ASUS above,
--- LG below).
+-- Strings only: an integer monitor selector is not the monitor ID in the Lua
+-- API (on 0.57.2, 2 resolves to nil and 1 to the active monitor). IDs also
+-- shift with what is plugged in, and the office LG shares HDMI-A-1 with the
+-- home OLED, so the externals are matched by hardware description. Layout
+-- comes from hyprmoncfg's "office" profile (laptop off, ASUS above, LG below).
+hl.bind(mainMod .. " + CTRL + 0", hl.dsp.workspace.move({ monitor = "eDP-1" }))
+hl.bind(mainMod .. " + CTRL + 1", hl.dsp.workspace.move({ monitor = "desc:ASUSTek COMPUTER INC PA278QV M1LMQS149292" }))
 hl.bind(mainMod .. " + CTRL + 2", hl.dsp.workspace.move({ monitor = "desc:LG Electronics LG ULTRAGEAR 0x00023FA3" }))
 
 -- Move focus with mainMod + HJKL
@@ -300,7 +299,7 @@ end, { locked = true })
 -- named ones are where the autostarted apps land.
 local workspace_names = { [1] = "slack", [2] = "web", [3] = "code", [10] = "zen" }
 for i = 1, 10 do
-    hl.workspace_rule({ workspace = tostring(i), persistent = true, default_name = workspace_names[i] })
+    hl.workspace_rule({ workspace = tostring(i), persistent = false, default_name = workspace_names[i] })
 end
 
 hl.workspace_rule({ workspace = "2", layout = "monocle" })

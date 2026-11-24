@@ -78,6 +78,11 @@ mode = "dark"
 source = "builtin"
 wallpaper_scheme = "m3-content"
 
+# Luciole palette handoff; the template ships with luciole-nightly (Terra).
+[theme.templates.user.luciole]
+input_path = "/usr/share/luciole/templates/colors.toml"
+output_path = "$XDG_CONFIG_HOME/luciole/colors.toml"
+
 [widget.audio_visualizer]
 show_when_idle = true
 
