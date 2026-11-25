@@ -15,7 +15,7 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "1" })
 ---------------------
 
 local terminal = "ghostty"
-local file_manager = "luciole" -- thunar stays installed as the fallback
+local file_manager = "luciole"
 local tui_file_manager = "yazi"
 local editor = "emacsclient -nc"
 local browser = "chromium-browser"
