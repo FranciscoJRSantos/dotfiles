@@ -1,0 +1,5 @@
+# Python tooling writes .ruff_cache at the repo root, dated per Ruff version, so
+# it is regenerable local state and must not be deployed. Git already ignores it,
+# but Stow does not read Git ignore rules. A package that has this file replaces
+# Stow's built-in ignore list, so any other entry has to be listed here too.
+.ruff_cache
