@@ -44,6 +44,10 @@ enabled = [ "nzlov/daily-wallpaper", "goodroot/noctwhspr" ]
 
 [shell]
 app_icon_colorize = true
+# Launcher, dock and taskbar launches become transient systemd user services, so
+# application children leave noctalia.service's cgroup. Without this, restarting
+# the shell (Restart=always) takes OpenCode and 1Password down with it.
+launch_apps_as_systemd_services = true
 panel_anchor_bar = "default"
 polkit_agent = true
 
