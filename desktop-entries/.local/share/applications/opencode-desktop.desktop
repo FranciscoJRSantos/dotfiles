@@ -1,0 +1,13 @@
+# Override of /usr/share/applications/opencode-desktop.desktop: run natively on Wayland so the
+# window follows the GTK color-scheme switch (under XWayland it never sees it).
+# deferred: copied from opencode 2.4.2, re-diff if the RPM changes this entry
+[Desktop Entry]
+Name=OpenCode
+Exec=/opt/OpenCode/ai.opencode --ozone-platform=wayland %U
+Terminal=false
+Type=Application
+Icon=ai.opencode
+StartupWMClass=ai.opencode.desktop
+NoDisplay=true
+Comment=Open source AI coding agent
+Categories=Development;
