@@ -23,10 +23,13 @@
 ;;     treated as a held tap, so holding down to repeat still works.
 ;;
 ;;   left-hand-keys / right-hand-keys
-;;     The key lists are what make same-hand rolls resolve as taps. They must
-;;     contain every key that can be pressed during ordinary typing: letters,
-;;     digits, Space, Enter, Backspace, Tab, Caps and the punctuation on each
-;;     side. Arrows and the function row are not typing keys and stay out.
+;;     A key listed here makes a same-hand press resolve the home-row key as a
+;;     tap, so rolls within one hand type letters instead of chording. The cost
+;;     is symmetric: a listed key also cancels the modifier while it is held, so
+;;     every key listed here loses its same-hand chord (Ctrl+Backspace,
+;;     Ctrl+Space, Ctrl+Tab, Alt+digit). Keep the lists to keys that are typed
+;;     but never chorded on the same hand: the letters, plus , . / ; which sit
+;;     under the right hand. Everything else stays out.
 ;;
 ;; After editing: kanata --check -c ~/.config/kanata/kanata.kbd
 ;;                systemctl --user restart kanata
@@ -38,8 +41,8 @@
 (defvar
   tap-time 200
   hold-time 190
-  left-hand-keys (1 2 3 4 5 q w e r t a s d f g z x c v b grv tab caps spc)
-  right-hand-keys (6 7 8 9 0 y u i o p h j k l ; n m , . / - = [ ] \ ' ret spc bspc)
+  left-hand-keys (q w e r t a s d f g z x c v b)
+  right-hand-keys (y u i o p h j k l ; n m , . /)
 )
 
 ;; Only this block is remapped. Mods, Space, Enter, digits, Tab and the

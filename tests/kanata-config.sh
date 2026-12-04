@@ -47,12 +47,13 @@ missing() { # <list> <key...>
 if [ -z "$left" ] || [ -z "$right" ]; then
     fail "could not read the hand key lists"
 else
-    left_typing=(1 2 3 4 5 q w e r t a s d f g z x c v b grv tab caps spc)
-    right_typing=(6 7 8 9 0 y u i o p h j k l ";" n m "," "." "/" "-" "=" "[" "]" "\\" "'" ret spc bspc)
+    # The lists carry the keys that are typed but never chorded on the same hand.
+    left_typing=(q w e r t a s d f g z x c v b)
+    right_typing=(y u i o p h j k l ";" n m "," "." "/")
     left_missing=$(missing "$left" "${left_typing[@]}")
     right_missing=$(missing "$right" "${right_typing[@]}")
     if [ -z "$left_missing" ]; then
-        report ok "left hand list covers every left-hand typing key"
+        report ok "left hand list covers every left-hand letter"
     else
         fail "left hand list is missing:$left_missing"
     fi
@@ -62,12 +63,14 @@ else
         fail "right hand list is missing:$right_missing"
     fi
 
-    # Navigation and the function row are deliberately out: they are not typed.
-    # Array elements are quoted, so a bracketed key name stays literal.
-    for key in up down left right home end pgup pgdn del esc \
+    # A listed key cancels its same-hand modifier, so chord keys must stay out or
+    # Ctrl+Backspace, Ctrl+Space, Ctrl+Tab and Alt+digit stop working.
+    for key in spc ret bspc tab caps grv - = "[" "]" "\\" "'" \
+               1 2 3 4 5 6 7 8 9 0 \
+               up down left right home end pgup pgdn del esc \
                f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12; do
         case " $left $right " in
-            *" $key "*) fail "$key does not belong in a same-hand typing list" ;;
+            *" $key "*) fail "$key is chorded on the same hand and must not be listed" ;;
         esac
     done
 fi
