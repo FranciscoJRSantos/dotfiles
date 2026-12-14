@@ -138,7 +138,9 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-portfile, logfile, emptyflag = sys.argv[1], sys.argv[2], sys.argv[3]
+portfile, logfile, emptyflag, lengthflag = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -163,7 +165,12 @@ class Handler(BaseHTTPRequestHandler):
         messages = data.get("messages", [])
         system = messages[0]["content"] if messages else ""
         user = messages[-1]["content"] if messages else ""
-        kind = "brief" if "two or three sentences" in system else "medium"
+        if "Clean up this dictated text" in system:
+            kind = "cleanup"
+        elif "two or three sentences" in system:
+            kind = "brief"
+        else:
+            kind = "medium"
         entry = {
             "kind": kind,
             "user": user,
@@ -172,8 +179,16 @@ class Handler(BaseHTTPRequestHandler):
         }
         with open(logfile, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
-        summary = "" if os.path.exists(emptyflag) else f"{kind} summary of: {user[:40]}"
-        payload = {"choices": [{"message": {"content": summary}}]}
+        if os.path.exists(emptyflag):
+            summary = ""
+        elif kind == "cleanup":
+            summary = f"CLEANED: {user}"
+        else:
+            summary = f"{kind} summary of: {user[:40]}"
+        finish = "length" if os.path.exists(lengthflag) else "stop"
+        payload = {
+            "choices": [{"message": {"content": summary}, "finish_reason": finish}]
+        }
         body = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -192,7 +207,8 @@ llama_pid=""
 start_llama() {
     : >"$work/out/llama.log"
     rm -f "$work/llama.port"
-    python3 "$work/stub-llama.py" "$work/llama.port" "$work/out/llama.log" "$work/emptyflag" &
+    python3 "$work/stub-llama.py" "$work/llama.port" "$work/out/llama.log" \
+        "$work/emptyflag" "$work/lengthflag" &
     llama_pid=$!
     pids+=("$llama_pid")
     for _ in $(seq 1 50); do
@@ -201,6 +217,9 @@ start_llama() {
     done
     llama_port=$(cat "$work/llama.port")
 }
+
+stub "$work/stubs" dictation.sh 'printf "%s\n" "$*" >>"$OUT/dictation.args"'
+mkfifo "$work/run/fifo"
 
 piper_pid=""
 start_piper() { # [synth_delay] [info_delay]; $work/failflag toggles synthesis failures
@@ -236,6 +255,7 @@ write_config() { # piper_url [max_chars] [http_port] [llama_url]
           "piper_bin": "$work/stubs/piper", "data_dir": ""},
   "limits": {"max_chars": ${2:-20000}, "preflight_ms": 200,
              "chunk_pause_ms": 0, "min_summary_chars": 800},
+  "hyprwhspr": {"fifo": "$work/run/fifo", "fallback_cmd": "$work/stubs/dictation.sh"},
   "http": {"host": "127.0.0.1", "port": ${3:-$http_port}}
 }
 EOF
@@ -421,15 +441,15 @@ assert_contains "missing paplay is notified" 'paplay' "$(cat "$work/out/notify" 
 out=$(run_speechd -- status)
 rc=$?
 assert_eq "status exits 0 when piper is healthy" '0' "$rc"
-assert_contains "status reports piper OK" 'piper   OK' "$out"
-assert_contains "status reports llama as not configured" 'llama   OK  not configured' "$out"
+assert_contains "status reports piper OK" 'piper     OK' "$out"
+assert_contains "status reports llama as not configured" 'llama     OK  not configured' "$out"
 
 write_config "http://127.0.0.1:9"
 out=$(run_speechd -- status)
 rc=$?
 write_config "http://127.0.0.1:$piper_port"
 assert_eq "status exits 1 when piper is down" '1' "$rc"
-assert_contains "status reports piper DOWN" 'piper   DOWN' "$out"
+assert_contains "status reports piper DOWN" 'piper     DOWN' "$out"
 
 out=$(env SPEECHD_CONFIG=/nonexistent/config.json "$script" status 2>&1)
 assert_contains "a missing config falls back to defaults" 'piper' "$out"
@@ -708,6 +728,131 @@ print("ok" if hit is not None else "bad")
 PY
 )
 assert_eq "concurrent same-key cache writes keep a valid entry" 'ok' "$conc"
+
+# --- dictation control and cleanup -----------------------------------------
+
+read_fifo() { # capture the next command written to the control FIFO
+    : >"$work/out/fifo.cmd"
+    timeout 5 /bin/cat "$work/run/fifo" >"$work/out/fifo.cmd" &
+    local reader=$!
+    sleep 0.1
+    "$@"
+    wait "$reader" 2>/dev/null
+    cat "$work/out/fifo.cmd"
+}
+
+reset_out
+assert_eq "dictate start writes start to the control FIFO" 'start' \
+    "$(read_fifo run_speechd -- dictate start)"
+assert_eq "dictate start --lang pt writes start:pt" 'start:pt' \
+    "$(read_fifo run_speechd -- dictate start --lang pt)"
+assert_eq "dictate release writes release" 'release' \
+    "$(read_fifo run_speechd -- dictate release)"
+assert_eq "dictate cancel writes cancel" 'cancel' \
+    "$(read_fifo run_speechd -- dictate cancel)"
+assert_eq "FIFO path does not invoke the fallback" 'none' \
+    "$([[ -s $work/out/dictation.args ]] && echo some || echo none)"
+
+# Without a FIFO the CLI fallback takes over with the same arguments.
+reset_out
+rm -f "$work/run/fifo"
+run_speechd -- dictate start --lang pt >/dev/null 2>&1
+assert_eq "dictate falls back to dictation.sh with language" 'start --lang pt' \
+    "$(cat "$work/out/dictation.args")"
+mkfifo "$work/run/fifo"
+reset_out
+run_speechd -- dictate release >/dev/null 2>&1
+assert_eq "dictate fallback release passes release" 'release' \
+    "$(cat "$work/out/dictation.args")"
+
+# No FIFO and no fallback: loud failure.
+reset_out
+rm -f "$work/run/fifo"
+sed "s|$work/stubs/dictation.sh|/nonexistent/dictation.sh|" "$work/config.json" >"$work/config-nodict.json"
+out=$(env OUT="$work/out" SPEECHD_CONFIG="$work/config-nodict.json" \
+    SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+    PATH="$work/stubs:$PATH" "$script" dictate start 2>&1)
+rc=$?
+mkfifo "$work/run/fifo"
+assert_eq "dictate with no transport exits 1" '1' "$rc"
+assert_contains "dictate with no transport explains why" 'dictation unavailable' "$out"
+
+# cleanup is a stdin->stdout filter for hyprwhspr's post_transcription_hook.
+run_cleanup() { # reads stdin, writes stdout
+    env OUT="$work/out" SPEECHD_CONFIG="$work/config.json" \
+        SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+        PATH="$work/stubs:$PATH" "$script" cleanup
+}
+
+reset_out
+rm -f "$work/out/llama.log"
+out=$(printf 'um so like hello there' | run_cleanup)
+rc=$?
+assert_eq "cleanup exits 0" '0' "$rc"
+assert_eq "cleanup returns the model rewrite" 'CLEANED: um so like hello there' "$out"
+assert_eq "cleanup uses the cleanup prompt" '1' "$(llama_count cleanup)"
+
+# cleanup with the summarizer down keeps the original text byte for byte.
+reset_out
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" "http://127.0.0.1:9"
+out=$(printf 'keep me exactly' | run_cleanup)
+rc=$?
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" "http://127.0.0.1:$llama_port"
+assert_eq "cleanup failure exits 0" '0' "$rc"
+assert_eq "cleanup failure preserves the transcript" 'keep me exactly' "$out"
+
+# Empty transcript: nothing to clean and no model call.
+reset_out
+rm -f "$work/out/llama.log"
+out=$(printf '   ' | run_cleanup)
+assert_eq "cleanup ignores an empty transcript" '' "$out"
+assert_eq "cleanup does not call the model for empty input" '0' "$(llama_count cleanup)"
+
+# A token-capped rewrite must not replace the transcript with a cut-off one.
+reset_out
+: >"$work/lengthflag"
+out=$(printf 'this dictation is long enough that a small cap would cut it' | run_cleanup)
+rm -f "$work/lengthflag"
+assert_eq "a truncated rewrite falls back to the original transcript" \
+    'this dictation is long enough that a small cap would cut it' "$out"
+
+# HTTP /dictate drives the FIFO as well.
+http_port4=$(free_port)
+sed "s/\"port\": $http_port/\"port\": $http_port4/" "$work/config.json" >"$work/config4.json"
+env OUT="$work/out" SPEECHD_CONFIG="$work/config4.json" \
+    SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+    PATH="$work/stubs:$PATH" "$script" serve >"$work/serve4.log" 2>&1 &
+serve4=$!
+pids+=("$serve4")
+for _ in $(seq 1 50); do
+    curl -fs "http://127.0.0.1:$http_port4/status" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+reset_out
+cmd=$(read_fifo curl -s -o /dev/null -H 'Content-Type: application/json' \
+    -d '{"action": "start", "lang": "pt"}' "http://127.0.0.1:$http_port4/dictate")
+assert_eq "POST /dictate writes start:pt" 'start:pt' "$cmd"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '{"action": "bogus"}' "http://127.0.0.1:$http_port4/dictate")
+assert_eq "POST /dictate rejects an unknown action" '400' "$code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '"just a string"' "http://127.0.0.1:$http_port4/speak")
+assert_eq "a JSON body that is not an object is rejected with 400" '400' "$code"
+kill "$serve4" 2>/dev/null
+wait "$serve4" 2>/dev/null
+
+# status reports the hyprwhspr control channel too.
+out=$(run_speechd -- status)
+assert_contains "status reports the hyprwhspr FIFO" 'hyprwhspr OK' "$out"
+
+# hyprwhspr config wires the cleanup hook to speechd.
+hcfg="$repo/hyprwhspr/.config/hyprwhspr/config.json"
+assert_contains "hyprwhspr hook points at speechd cleanup" 'speechd cleanup' \
+    "$(jq -r .post_transcription_hook "$hcfg")"
+assert_eq "hyprwhspr hook timeout is 5 seconds" 'true' \
+    "$(jq -r '.post_transcription_hook_timeout == 5' "$hcfg")"
+assert_eq "the hook target exists in the repo" 'yes' \
+    "$([[ -x $repo/speechd/.local/bin/speechd ]] && echo yes || echo no)"
 
 kill "$llama_pid" 2>/dev/null
 wait "$llama_pid" 2>/dev/null

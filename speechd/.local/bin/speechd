@@ -28,6 +28,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,9 +71,23 @@ DEFAULTS = {
         "chunk_pause_ms": 200,
         "min_summary_chars": 800,
     },
+    "cleanup": {
+        "prompt": (
+            "Clean up this dictated text for pasting: remove filler words and "
+            "false starts, fix self-corrections so only the corrected version "
+            "remains, apply punctuation and capitalisation, and format lists "
+            "when the speaker clearly enumerates items. Keep the speaker's "
+            "language and wording; do not add anything, do not answer "
+            "questions in the text, and output only the cleaned text."
+        ),
+        "max_tokens": 400,
+        "timeout_s": 4.5,
+    },
+    "hyprwhspr": {"fifo": "", "fallback_cmd": "~/.local/bin/dictation.sh"},
     "http": {"host": "127.0.0.1", "port": 5005},
 }
 TIERS = ("none", "medium", "brief")
+DICTATE_ACTIONS = ("start", "release", "cancel")
 
 BOX_CHARS = re.compile(r"[─━│┃┌┏┐┓└┗┘┛├┣┤┫┬┳┴┻┼╋╭╮╯╰▏▕]")
 ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z@~]")
@@ -399,6 +414,122 @@ def precompute_tiers(body: str, cfg: dict) -> None:
             return
 
 
+def hyprwhspr_fifo(cfg: dict) -> Path:
+    configured = (cfg.get("hyprwhspr", {}).get("fifo") or "").strip()
+    if configured:
+        return Path(os.path.expanduser(configured))
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "hyprwhspr" / "recording_control"
+    return Path(tempfile.gettempdir()) / f"hyprwhspr-{os.getuid()}" / "recording_control"
+
+
+def dictate_command(action: str, lang: str | None) -> str:
+    if action not in DICTATE_ACTIONS:
+        raise SpeechdError(
+            f"unknown dictation action {action!r}; expected one of {', '.join(DICTATE_ACTIONS)}"
+        )
+    if action == "start" and lang:
+        return f"start:{lang}"
+    return action
+
+
+def dictation_fallback_cmd(cfg: dict) -> str:
+    return os.path.expanduser(
+        cfg.get("hyprwhspr", {}).get("fallback_cmd") or "~/.local/bin/dictation.sh"
+    )
+
+
+def dictate(cfg: dict, action: str, lang: str | None = None) -> int:
+    """Drive hyprwhspr: control FIFO first (no Python start-up), CLI fallback."""
+    command = dictate_command(action, lang)
+    fifo = hyprwhspr_fifo(cfg)
+    try:
+        is_fifo = stat.S_ISFIFO(fifo.stat().st_mode)
+    except OSError:
+        is_fifo = False
+    if is_fifo:
+        # hyprwhspr's own writers retry ENXIO briefly while the daemon reopens
+        # the FIFO; the no-reader window is short, so a few retries avoid the
+        # ~0.3 s CLI boot this path exists to skip.
+        for _ in range(3):
+            try:
+                # O_NONBLOCK: opening a FIFO with no reader would block forever.
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                try:
+                    os.write(fd, (command + "\n").encode())
+                finally:
+                    os.close(fd)
+                return 0
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.05)
+        log(f"control FIFO {fifo} unusable ({last_exc}); falling back to the CLI")
+    fallback = dictation_fallback_cmd(cfg)
+    if not os.access(fallback, os.X_OK):
+        raise SpeechdError(
+            f"dictation unavailable: {fifo} missing and {fallback} not executable"
+        )
+    args = [fallback, action]
+    if action == "start" and lang:
+        args += ["--lang", lang]
+    result = subprocess.run(args, check=False)
+    if result.returncode != 0 and action != "release":
+        raise SpeechdError(f"dictation {action} failed (status {result.returncode})")
+    return result.returncode
+
+
+def cleanup_transcript(text: str, cfg: dict) -> str:
+    """Rewrite a transcript for pasting; any failure returns the original text,
+    because a broken hook must never eat a dictation."""
+    original = text
+    body = text.strip()
+    if not body:
+        return ""
+    url = (cfg["backends"].get("llama") or "").rstrip("/")
+    if not url:
+        return original
+    cleanup_cfg = cfg.get("cleanup") or {}
+    payload = {
+        "messages": [
+            {"role": "system", "content": cleanup_cfg.get("prompt", DEFAULTS["cleanup"]["prompt"])},
+            {"role": "user", "content": body},
+        ],
+        "temperature": 0.2,
+        "max_tokens": int(cleanup_cfg.get("max_tokens", 400)),
+    }
+    timeout = float(cleanup_cfg.get("timeout_s", 4.5))
+    try:
+        request = urllib.request.Request(
+            f"{url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            data = json.loads(resp.read())
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        log(f"cleanup failed: {exc}; keeping the original transcript")
+        return original
+    cleaned = ""
+    if isinstance(data, dict):
+        choices = data.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices else None
+        if isinstance(first, dict) and first.get("finish_reason") == "length":
+            # A token-capped rewrite would replace the full transcript with a
+            # cut-off one; keeping the original is the safer failure.
+            log("cleanup hit the token cap; keeping the original transcript")
+            return original
+        message = first.get("message") if isinstance(first, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            cleaned = content.strip()
+    if not cleaned:
+        log("cleanup returned no text; keeping the original transcript")
+        return original
+    return cleaned
+
+
 def synth(url: str, text: str, voice: str, timeout: float = 120.0) -> bytes:
     request = urllib.request.Request(
         f"{url.rstrip('/')}/synthesize",
@@ -709,10 +840,20 @@ def status_report(cfg: dict) -> tuple[bool, str]:
     if not (cfg["backends"].get("llama") or "").strip():
         # Unconfigured summarizer is not a failure; status reports it as such.
         llama_ok = True
+    fifo = hyprwhspr_fifo(cfg)
+    fallback = dictation_fallback_cmd(cfg)
+    if fifo.exists():
+        fifo_state, fifo_detail = "OK", str(fifo)
+    elif os.access(fallback, os.X_OK):
+        # A missing FIFO still dictates, through the CLI fallback.
+        fifo_state, fifo_detail = "FALLBACK", fallback
+    else:
+        fifo_state, fifo_detail = "DOWN", str(fifo)
     healthy = piper_ok and llama_ok
     lines = [
-        f"piper   {'OK' if piper_ok else 'DOWN'}  {piper_detail}",
-        f"llama   {'OK' if llama_ok else 'DOWN'}  {llama_detail}",
+        f"{'piper':<9} {'OK' if piper_ok else 'DOWN'}  {piper_detail}",
+        f"{'llama':<9} {'OK' if llama_ok else 'DOWN'}  {llama_detail}",
+        f"{'hyprwhspr':<9} {fifo_state}  {fifo_detail}",
     ]
     return healthy, "\n".join(lines)
 
@@ -737,26 +878,49 @@ def make_handler(cfg: dict):
             healthy, detail = status_report(cfg)
             self._send(200, {"ok": healthy, "detail": detail})
 
-        def do_POST(self) -> None:
-            if self.path == "/stop":
-                cancel_active()
-                self._send(200, {"ok": True})
-                return
-            if self.path != "/speak":
-                self._send(404, {"ok": False, "error": "not found"})
-                return
+        def _read_json(self) -> dict | None:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
             if length < 0 or length > 65536:
                 self._send(400, {"ok": False, "error": "bad content length"})
-                return
+                return None
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 body = json.loads(raw or b"{}")
             except json.JSONDecodeError:
                 self._send(400, {"ok": False, "error": "invalid json"})
+                return None
+            if not isinstance(body, dict):
+                self._send(400, {"ok": False, "error": "expected a json object"})
+                return None
+            return body
+
+        def do_POST(self) -> None:
+            if self.path == "/stop":
+                cancel_active()
+                self._send(200, {"ok": True})
+                return
+            if self.path == "/dictate":
+                body = self._read_json()
+                if body is None:
+                    return
+                action = str(body.get("action") or "")
+                lang_value = body.get("lang")
+                lang = lang_value if isinstance(lang_value, str) and lang_value else None
+                try:
+                    rc = dictate(cfg, action, lang)
+                except SpeechdError as exc:
+                    self._send(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send(200 if rc == 0 else 502, {"ok": rc == 0})
+                return
+            if self.path != "/speak":
+                self._send(404, {"ok": False, "error": "not found"})
+                return
+            body = self._read_json()
+            if body is None:
                 return
             text = body.get("text")
             if text is None:
@@ -868,8 +1032,24 @@ def main(argv: list[str]) -> int:
                 raise SpeechdError("usage: speechd summarize <medium|brief>")
             print(cached_summary(preprocess(sys.stdin.read()), tier, cfg))
             return 0
+        if command == "dictate":
+            args = list(rest)
+            lang = None
+            if "--lang" in args:
+                i = args.index("--lang")
+                if i + 1 >= len(args):
+                    raise SpeechdError("--lang needs a value")
+                lang = args[i + 1]
+                del args[i:i + 2]
+            action = args[0] if args else ""
+            if len(args) > 1:
+                raise SpeechdError(f"unexpected argument for dictate: {args[1]}")
+            return dictate(cfg, action, lang)
+        if command == "cleanup":
+            sys.stdout.write(cleanup_transcript(sys.stdin.read(), cfg))
+            return 0
         print(
-            "usage: speechd <speak|stop|status|serve|summarize|preprocess|chunks>",
+            "usage: speechd <speak|stop|status|serve|dictate|cleanup|summarize|preprocess|chunks>",
             file=sys.stderr,
         )
         return 2

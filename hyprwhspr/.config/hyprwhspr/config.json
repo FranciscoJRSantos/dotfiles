@@ -5,5 +5,7 @@
   "model": "large-v3-turbo",
   "inject_mode": "wtype",
   "audio_ducking": true,
-  "whisper_prompt_pt": "Transcreve em português europeu, com pontuação e capitalização corretas."
+  "whisper_prompt_pt": "Transcreve em portugu\u00eas europeu, com pontua\u00e7\u00e3o e capitaliza\u00e7\u00e3o corretas.",
+  "post_transcription_hook": "$HOME/.local/bin/speechd cleanup",
+  "post_transcription_hook_timeout": 5.0
 }

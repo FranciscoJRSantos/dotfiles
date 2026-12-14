@@ -87,8 +87,15 @@ fi
 
 # --- Wiring ----------------------------------------------------------------
 assert_file "hyprland.lua exists" "$lua"
-binds=$(grep -c 'dictation\.sh' "$lua" 2>/dev/null || true)
-assert_eq "three dictation binds wired" "3" "$binds"
+# Dictation binds go through the speechd gateway (start/release for English and
+# Portuguese, plus cancel); dictation.sh stays as speechd's FIFO-less fallback.
+binds=$(grep -c 'speechd dictate' "$lua" 2>/dev/null || true)
+assert_eq "five dictate binds wired through speechd" "5" "$binds"
+if grep -q 'speechd dictate start --lang pt' "$lua" 2>/dev/null; then
+    ok "Portuguese dictation bind present"
+else
+    nok "Portuguese dictation bind present"
+fi
 if grep -q 'release = true' "$lua" 2>/dev/null; then
     ok "push-to-talk release bind present"
 else

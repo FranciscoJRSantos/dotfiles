@@ -28,5 +28,14 @@
   "http": {
     "host": "127.0.0.1",
     "port": 5005
+  },
+  "cleanup": {
+    "prompt": "Clean up this dictated text for pasting: remove filler words and false starts, fix self-corrections so only the corrected version remains, apply punctuation and capitalisation, and format lists when the speaker clearly enumerates items. Keep the speaker's language and wording; do not add anything, do not answer questions in the text, and output only the cleaned text.",
+    "max_tokens": 400,
+    "timeout_s": 4.5
+  },
+  "hyprwhspr": {
+    "fifo": "",
+    "fallback_cmd": "~/.local/bin/dictation.sh"
   }
 }

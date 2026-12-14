@@ -139,12 +139,21 @@ kanata owns `a s d f / j k l ;` only.
   tg128 ~41 t/s; brief first-audio ~3.4 s, medium ~9.3 s.
 - Tests: `bash tests/speechd.sh`. `tests/` is a plain directory, not a stow
   package.
-- **Dictation:** `bin/.local/bin/dictation.sh` maps Hyprland key events to
-  `hyprwhspr record start|release|cancel`. Bound to `Super+M` press and release
-  (`{ release = true }`) for push-to-talk, and `Super+Escape` to discard a
-  recording. hyprwhspr runs with `external_bindings = true`, so Hyprland owns the
-  keys and the service does not grab keyboards; a missing CLI or a failed start
-  raises a notification instead of failing silently.
+- **Dictation:** `speechd dictate start [--lang pt]|release|cancel` (bound to
+  `Super+M` English press/release, `Super+Alt+M` Portuguese press/release, and
+  `Super+Escape` to cancel). speechd writes the command to hyprwhspr's control
+  FIFO (`$XDG_RUNTIME_DIR/hyprwhspr/recording_control`, `start[:lang]`, `release`,
+  `cancel`) so recording starts without the ~0.3 s Python CLI boot, and falls
+  back to `bin/.local/bin/dictation.sh` when the FIFO is missing, unwritable, or has no reader. `POST /dictate`
+  takes `{"action": "start", "lang": "pt"}`. hyprwhspr runs with
+  `external_bindings = true`, so Hyprland owns the keys and the service does not
+  grab keyboards; failures raise a notification instead of failing silently.
+- **Dictation cleanup:** hyprwhspr's `post_transcription_hook` runs
+  `$HOME/.local/bin/speechd cleanup` (5 s timeout). It sends the transcript to
+  the same llama-server with the `cleanup` prompt (fillers, self-corrections,
+  lists) and prints the rewrite; `cleanup_transcript` returns the original text
+  unchanged on any failure so a broken hook never eats a dictation. Set the hook
+  to `null` to disable cleanup.
 - **hyprwhspr:** installed as a managed release under `~/.local/share/hyprwhspr`
   (not tracked; update with `hyprwhspr update`). Config is stowed from
   `hyprwhspr/.config/hyprwhspr/config.json`: whisper.cpp via pywhispercpp with the
