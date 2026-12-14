@@ -1,0 +1,20 @@
+[Unit]
+Description=llama-server for speechd summaries and dictation cleanup (Gemma 4 E2B, Vulkan)
+After=pipewire.service
+After=graphical-session.target
+
+[Service]
+# llama.cpp b13267 Vulkan release under ~/.local/share/llama.cpp; the GGUF is a
+# downstream download, not tracked. --reasoning off keeps the model from
+# spending tokens thinking; --cache-ram 512 bounds the prompt cache in RAM.
+ExecStart=%h/.local/share/llama.cpp/releases/llama-b13267/llama-server \
+    -m %h/.local/share/models/gemma-4-E2B/gemma-4-E2B_q4_0-it.gguf \
+    -ngl 99 -c 8192 -fa on -np 1 --reasoning off \
+    --cache-ram 512 --host 127.0.0.1 --port 8091
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

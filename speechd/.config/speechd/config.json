@@ -1,7 +1,7 @@
 {
   "backends": {
     "piper": "http://127.0.0.1:5000",
-    "llama": ""
+    "llama": "http://127.0.0.1:8091"
   },
   "tts": {
     "voice": "en_US-ryan-high",
@@ -9,10 +9,21 @@
     "piper_bin": "",
     "data_dir": ""
   },
+  "tiers": {
+    "medium": {
+      "prompt": "Summarize the text below for someone who will hear it read aloud. Keep its structure: retain headings and bullet points when present. Target about one third of the original length, emphasising decisions, facts and action items. Use the same language as the text. Output only the summary, with no preamble.",
+      "max_tokens": 600
+    },
+    "brief": {
+      "prompt": "Summarize the text below in two or three sentences, one paragraph. Give only the gist. Use the same language as the text. Output only the summary, with no preamble.",
+      "max_tokens": 200
+    }
+  },
   "limits": {
     "max_chars": 20000,
     "preflight_ms": 200,
-    "chunk_pause_ms": 200
+    "chunk_pause_ms": 200,
+    "min_summary_chars": 800
   },
   "http": {
     "host": "127.0.0.1",

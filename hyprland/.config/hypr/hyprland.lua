@@ -204,6 +204,10 @@ hl.bind(mainMod .. " + V", hl.dsp.exec_cmd(ipc .. "panel-toggle clipboard"))
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd speak"))
 -- Stop the read that is currently playing.
 hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd stop"))
+-- Summarized reads: a structured third-length skim (Super+Alt+R) and a short
+-- gist (Super+Alt+Shift+R). Below ~800 chars the gateway reads verbatim anyway.
+hl.bind(mainMod .. " + ALT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd speak --tier medium"))
+hl.bind(mainMod .. " + ALT + SHIFT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd speak --tier brief"))
 
 -- Dictation (hyprwhspr): press starts recording, release stops. Escape discards
 -- an accidental recording without transcribing. Absolute path because

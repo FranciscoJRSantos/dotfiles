@@ -130,6 +130,78 @@ with open(portfile, "w", encoding="utf-8") as fh:
 server.serve_forever()
 PY
 
+# A llama-server stub: /health answers, /v1/chat/completions returns a summary
+# tagged with the tier it was asked for and logs each request.
+cat >"$work/stub-llama.py" <<'LLAMAPY'
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+portfile, logfile, emptyflag = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path != "/health":
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        data = json.loads(self.rfile.read(length) or b"{}")
+        messages = data.get("messages", [])
+        system = messages[0]["content"] if messages else ""
+        user = messages[-1]["content"] if messages else ""
+        kind = "brief" if "two or three sentences" in system else "medium"
+        entry = {
+            "kind": kind,
+            "user": user,
+            "max_tokens": data.get("max_tokens"),
+            "temperature": data.get("temperature"),
+        }
+        with open(logfile, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        summary = "" if os.path.exists(emptyflag) else f"{kind} summary of: {user[:40]}"
+        payload = {"choices": [{"message": {"content": summary}}]}
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(portfile, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+LLAMAPY
+
+llama_pid=""
+start_llama() {
+    : >"$work/out/llama.log"
+    rm -f "$work/llama.port"
+    python3 "$work/stub-llama.py" "$work/llama.port" "$work/out/llama.log" "$work/emptyflag" &
+    llama_pid=$!
+    pids+=("$llama_pid")
+    for _ in $(seq 1 50); do
+        [[ -s $work/llama.port ]] && break
+        sleep 0.1
+    done
+    llama_port=$(cat "$work/llama.port")
+}
+
 piper_pid=""
 start_piper() { # [synth_delay] [info_delay]; $work/failflag toggles synthesis failures
     : >"$work/out/piper.texts"
@@ -156,20 +228,26 @@ free_port() {
 }
 http_port=$(free_port)
 
-write_config() { # piper_url [max_chars] [http_port]
+write_config() { # piper_url [max_chars] [http_port] [llama_url]
     cat >"$work/config.json" <<EOF
 {
-  "backends": {"piper": "$1", "llama": ""},
+  "backends": {"piper": "$1", "llama": "${4:-}"},
   "tts": {"voice": "en_US-ryan-high", "sample_rate": 22050,
           "piper_bin": "$work/stubs/piper", "data_dir": ""},
-  "limits": {"max_chars": ${2:-20000}, "preflight_ms": 200, "chunk_pause_ms": 0},
+  "limits": {"max_chars": ${2:-20000}, "preflight_ms": 200,
+             "chunk_pause_ms": 0, "min_summary_chars": 800},
   "http": {"host": "127.0.0.1", "port": ${3:-$http_port}}
 }
 EOF
 }
 write_config "http://127.0.0.1:$piper_port"
 
-reset_out() { rm -f "$work"/out/*; : >"$work/out/piper.texts"; }
+# Wipe per-command outputs but keep llama.log: summarization tests count
+# requests across several invocations on purpose (reset it explicitly).
+reset_out() {
+    find "$work/out" -type f ! -name llama.log -delete
+    : >"$work/out/piper.texts"
+}
 
 # Run speechd with stubbed wl-paste/paplay/notify-send/piper on PATH.
 run_speechd() { # [env assignments...] -- args...
@@ -177,7 +255,8 @@ run_speechd() { # [env assignments...] -- args...
     while [[ ${1:-} != -- ]]; do envs+=("$1"); shift; done
     shift
     env OUT="$work/out" SPEECHD_CONFIG="$work/config.json" \
-        SPEECHD_RUNTIME_DIR="$work/run" PATH="$work/stubs:$PATH" "${envs[@]}" \
+        SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+        PATH="$work/stubs:$PATH" "${envs[@]}" \
         "$script" "$@" </dev/null
 }
 
@@ -329,7 +408,8 @@ reset_out
 # A PATH without paplay but with the rest of the stubs and python3 for the shebang.
 ln -sf "$(command -v python3)" "$work/stubs-nopaplay/python3"
 out=$(env OUT="$work/out" SPEECHD_CONFIG="$work/config.json" \
-    SPEECHD_RUNTIME_DIR="$work/run" PATH="$work/stubs-nopaplay" \
+    SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+    PATH="$work/stubs-nopaplay" \
     STUB_PRIMARY='hello' "$script" speak 2>&1)
 rc=$?
 assert_eq "missing paplay exits 1" '1' "$rc"
@@ -395,7 +475,8 @@ assert_contains "only the second text was played" 'second read' \
 
 serve_log=$work/serve.log
 env OUT="$work/out" SPEECHD_CONFIG="$work/config.json" \
-    SPEECHD_RUNTIME_DIR="$work/run" PATH="$work/stubs:$PATH" \
+    SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+    PATH="$work/stubs:$PATH" \
     "$script" serve >"$serve_log" 2>&1 &
 serve_pid=$!
 pids+=("$serve_pid")
@@ -429,7 +510,8 @@ wait "$serve_pid" 2>/dev/null
 port2=$(free_port)
 sed "s/\"port\": $http_port/\"port\": $port2/" "$work/config.json" >"$work/config2.json"
 env OUT="$work/out" SPEECHD_CONFIG="$work/config2.json" \
-    SPEECHD_RUNTIME_DIR="$work/run" PATH="$work/stubs:$PATH" STUB_PLAY_DELAY=3 \
+    SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+    PATH="$work/stubs:$PATH" STUB_PLAY_DELAY=3 \
     "$script" serve >"$work/serve2.log" 2>&1 &
 serve2=$!
 pids+=("$serve2")
@@ -483,6 +565,152 @@ assert_contains "serve stayed up after replacement" '200' \
 
 kill "$serve2" 2>/dev/null
 wait "$serve2" 2>/dev/null
+write_config "http://127.0.0.1:$piper_port"
+
+# --- summarization tiers ---------------------------------------------------
+
+start_llama
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" "http://127.0.0.1:$llama_port"
+
+llama_count() { # kind -> number of logged requests for that tier
+    [[ -f $work/out/llama.log ]] || { echo 0; return; }
+    local n
+    n=$(grep -c "\"kind\": \"$1\"" "$work/out/llama.log" 2>/dev/null || true)
+    echo "${n:-0}"
+}
+wait_llama_count() { # kind minimum
+    local kind=$1 min=$2 i
+    for i in $(seq 1 40); do
+        (( $(llama_count "$kind") >= min )) && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+short_text='Just a short line.'
+long_text=$(printf 'This sentence is long enough to cross the summarizer threshold with ease. %.0s' {1..12})
+
+# Below the threshold the tier is a silent no-op: verbatim, model untouched.
+reset_out
+rm -f "$work/out/llama.log"
+STUB_PRIMARY="$short_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+assert_eq "a short selection is read verbatim whatever the tier" "$short_text" \
+    "$(cat "$work/out/piper.texts")"
+assert_eq "a short selection never calls the summarizer" '0' \
+    "$(llama_count brief)"
+
+# Above the threshold the brief tier speaks what the model returned.
+reset_out
+rm -f "$work/out/llama.log"
+STUB_PRIMARY="$long_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+rc=$?
+assert_eq "brief tier speak exits 0" '0' "$rc"
+assert_contains "brief tier speaks the model summary" 'brief summary of:' \
+    "$(cat "$work/out/piper.texts")"
+assert_eq "a fresh brief press asks the model exactly once" '1' "$(llama_count brief)"
+assert_eq "brief request carries the tier temperature" '0.2' \
+    "$(jq -r 'select(.kind == "brief") | .temperature' "$work/out/llama.log" | head -1)"
+assert_eq "brief request carries the configured token cap" '200' \
+    "$(jq -r 'select(.kind == "brief") | .max_tokens' "$work/out/llama.log" | head -1)"
+assert_eq "brief tier speaks the summary, not the source" 'summary' \
+    "$([[ $(wc -c <"$work/out/piper.texts") -lt ${#long_text} ]] && echo summary || echo source)"
+
+# The same selection is answered from cache the second time.
+before=$(llama_count brief)
+reset_out
+STUB_PRIMARY="$long_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+sleep 0.2
+assert_eq "a cached summary is reused" "$before" "$(llama_count brief)"
+assert_contains "the cached summary is spoken" 'brief summary of:' \
+    "$(cat "$work/out/piper.texts")"
+
+# A verbatim read warms both tiers in the background.
+reset_out
+fresh_text=$(printf 'Another fresh paragraph for the precompute path to exercise. %.0s' {1..14})
+b0=$(llama_count brief)
+m0=$(llama_count medium)
+# A little playback time so the daemon precompute thread outlives the first chunk.
+STUB_PRIMARY="$fresh_text" STUB_CLIP='' STUB_PLAY_DELAY=0.1 run_speechd -- speak >/dev/null 2>&1
+wait_llama_count brief $((b0 + 1)) && wait_llama_count medium $((m0 + 1))
+assert_eq "verbatim read precomputes both tiers" "yes" \
+    "$( (( $(llama_count brief) > b0 && $(llama_count medium) > m0 )) && echo yes || echo no )"
+assert_contains "verbatim read still speaks the source" 'Another fresh paragraph' \
+    "$(cat "$work/out/piper.texts")"
+b1=$(llama_count brief)
+reset_out
+STUB_PRIMARY="$fresh_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+assert_eq "tier reached for after precompute is a cache hit" "$b1" "$(llama_count brief)"
+
+# Summarizer down: notify and fall back to reading the source text. Fresh text
+# so the cache cannot answer for the dead server.
+reset_out
+down_text=$(printf 'Unique words for the summarizer down case only here. %.0s' {1..16})
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" "http://127.0.0.1:9"
+STUB_PRIMARY="$down_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+rc=$?
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" "http://127.0.0.1:$llama_port"
+assert_eq "summarizer failure still reads aloud" '0' "$rc"
+assert_contains "summarizer failure is notified" 'summarizer failed' \
+    "$(cat "$work/out/notify" 2>/dev/null)"
+assert_contains "summarizer failure falls back to the source text" 'Unique words for the summarizer' \
+    "$(cat "$work/out/piper.texts")"
+
+# HTTP callers can pick a tier too.
+reset_out
+http_port3=$(free_port)
+sed "s/\"port\": $http_port/\"port\": $http_port3/" "$work/config.json" >"$work/config3.json"
+env OUT="$work/out" SPEECHD_CONFIG="$work/config3.json" \
+    SPEECHD_RUNTIME_DIR="$work/run" SPEECHD_CACHE_DIR="$work/cache" \
+    PATH="$work/stubs:$PATH" \
+    "$script" serve >"$work/serve3.log" 2>&1 &
+serve3=$!
+pids+=("$serve3")
+for _ in $(seq 1 50); do
+    curl -fs "http://127.0.0.1:$http_port3/status" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+media_text=$(printf 'A third distinct paragraph with enough length to be summarised by the model. %.0s' {1..13})
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d "$(jq -cn --arg t "$media_text" '{text: $t, tier: "medium"}')" \
+    "http://127.0.0.1:$http_port3/speak")
+assert_eq "POST /speak with a tier returns 200" '200' "$code"
+assert_contains "POST /speak tier speaks the summary" 'medium summary of:' \
+    "$(cat "$work/out/piper.texts")"
+kill "$serve3" 2>/dev/null
+wait "$serve3" 2>/dev/null
+
+# A 200 response with empty content must also fall back to verbatim.
+reset_out
+: >"$work/emptyflag"
+empty_text=$(printf 'Distinct words so the empty summary case has no cache hit. %.0s' {1..16})
+STUB_PRIMARY="$empty_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+rc=$?
+rm -f "$work/emptyflag"
+assert_eq "empty summary still reads aloud" '0' "$rc"
+assert_contains "empty summary falls back to the source" 'Distinct words so the empty' \
+    "$(cat "$work/out/piper.texts")"
+assert_contains "empty summary is notified" 'returned no text' \
+    "$(cat "$work/out/notify" 2>/dev/null)"
+
+# Two threads storing the same cache key must never publish a torn file.
+conc=$(SPEECHD_CACHE_DIR="$work/cache-conc" python3 - "$script" <<'PY'
+import importlib.machinery, importlib.util, json, sys, threading
+loader = importlib.machinery.SourceFileLoader("sp", sys.argv[1])
+spec = importlib.util.spec_from_loader("sp", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+for i in range(20):
+    ths = [threading.Thread(target=m.cache_put, args=("same body", "brief", f"s{i}-{j}"))
+           for j in range(2)]
+    for t in ths: t.start()
+    for t in ths: t.join()
+hit = m.cache_get("same body", "brief")
+print("ok" if hit is not None else "bad")
+PY
+)
+assert_eq "concurrent same-key cache writes keep a valid entry" 'ok' "$conc"
+
+kill "$llama_pid" 2>/dev/null
+wait "$llama_pid" 2>/dev/null
 write_config "http://127.0.0.1:$piper_port"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

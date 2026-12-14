@@ -21,6 +21,7 @@ Environment:
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import queue
@@ -38,6 +39,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Self
 
+MEDIUM_PROMPT = (
+    "Summarize the text below for someone who will hear it read aloud. "
+    "Keep its structure: retain headings and bullet points when present. "
+    "Target about one third of the original length, emphasising decisions, "
+    "facts and action items. Use the same language as the text. Output only "
+    "the summary, with no preamble."
+)
+BRIEF_PROMPT = (
+    "Summarize the text below in two or three sentences, one paragraph. Give "
+    "only the gist. Use the same language as the text. Output only the "
+    "summary, with no preamble."
+)
+
 DEFAULTS = {
     "backends": {"piper": "http://127.0.0.1:5000", "llama": ""},
     "tts": {
@@ -46,9 +60,19 @@ DEFAULTS = {
         "piper_bin": "",
         "data_dir": "",
     },
-    "limits": {"max_chars": 20000, "preflight_ms": 200, "chunk_pause_ms": 200},
+    "tiers": {
+        "medium": {"prompt": MEDIUM_PROMPT, "max_tokens": 600},
+        "brief": {"prompt": BRIEF_PROMPT, "max_tokens": 200},
+    },
+    "limits": {
+        "max_chars": 20000,
+        "preflight_ms": 200,
+        "chunk_pause_ms": 200,
+        "min_summary_chars": 800,
+    },
     "http": {"host": "127.0.0.1", "port": 5005},
 }
+TIERS = ("none", "medium", "brief")
 
 BOX_CHARS = re.compile(r"[─━│┃┌┏┐┓└┗┘┛├┣┤┫┬┳┴┻┼╋╭╮╯╰▏▕]")
 ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z@~]")
@@ -241,6 +265,45 @@ def runtime_dir() -> Path:
     return path
 
 
+def cache_dir() -> Path:
+    override = os.environ.get("SPEECHD_CACHE_DIR")
+    if override:
+        path = Path(override)
+    elif os.environ.get("XDG_CACHE_HOME"):
+        path = Path(os.environ["XDG_CACHE_HOME"]) / "speechd" / "summaries"
+    else:
+        path = Path(os.path.expanduser("~/.cache")) / "speechd" / "summaries"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cache_key(body: str, tier: str) -> str:
+    return hashlib.sha256(f"v1\n{tier}\n{body}".encode()).hexdigest()
+
+
+def cache_get(body: str, tier: str) -> str | None:
+    path = cache_dir() / f"{cache_key(body, tier)}.json"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    summary = data.get("summary")
+    return summary if isinstance(summary, str) and summary else None
+
+
+def cache_put(body: str, tier: str, summary: str) -> None:
+    key = cache_key(body, tier)
+    path = cache_dir() / f"{key}.json"
+    # Unique per writer so two threads storing the same key never interleave.
+    tmp = path.with_name(f".{key}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps({"tier": tier, "summary": summary}), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        log(f"could not write summary cache: {exc}")
+
+
 # --- backends --------------------------------------------------------------
 
 
@@ -256,6 +319,84 @@ def check_piper(cfg: dict) -> tuple[bool, str]:
     except (urllib.error.URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
         return False, f"{url} unreachable ({reason})"
+
+
+def check_llama(cfg: dict) -> tuple[bool, str]:
+    url = (cfg["backends"].get("llama") or "").rstrip("/")
+    if not url:
+        return False, "not configured"
+    timeout = max(0.05, int(cfg["limits"]["preflight_ms"]) / 1000)
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=timeout) as resp:
+            ok = resp.status == 200
+            return ok, f"{url} ({'ok' if ok else 'HTTP ' + str(resp.status)})"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, f"{url} unreachable ({getattr(exc, 'reason', exc)})"
+
+
+def summarize(body: str, tier: str, cfg: dict) -> str:
+    url = (cfg["backends"].get("llama") or "").rstrip("/")
+    if not url:
+        raise SpeechdError("summarizer not configured (backends.llama is empty)")
+    tier_cfg = cfg["tiers"].get(tier)
+    if not isinstance(tier_cfg, dict) or not tier_cfg.get("prompt"):
+        raise SpeechdError(f"no prompt configured for tier {tier}")
+    payload = {
+        "messages": [
+            {"role": "system", "content": tier_cfg["prompt"]},
+            {"role": "user", "content": body},
+        ],
+        "temperature": 0.2,
+        "max_tokens": int(tier_cfg.get("max_tokens", 400)),
+    }
+    request = urllib.request.Request(
+        f"{url}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=120) as resp:
+        data = json.loads(resp.read())
+    text = ""
+    if isinstance(data, dict):
+        choices = data.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices else None
+        message = first.get("message") if isinstance(first, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            text = content.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    if not text:
+        raise SpeechdError("summarizer returned no text")
+    return text
+
+
+def cached_summary(body: str, tier: str, cfg: dict) -> str:
+    hit = cache_get(body, tier)
+    if hit is not None:
+        return hit
+    summary = summarize(body, tier, cfg)
+    cache_put(body, tier, summary)
+    return summary
+
+
+def precompute_tiers(body: str, cfg: dict) -> None:
+    """Warm both tier summaries while the verbatim read plays, so reaching for
+    a shorter tier on the same selection is instant."""
+    min_chars = int(cfg["limits"].get("min_summary_chars", 800))
+    if len(body) < min_chars:
+        return
+    if not (cfg["backends"].get("llama") or "").strip():
+        return
+    for tier in ("brief", "medium"):
+        if cache_get(body, tier) is not None:
+            continue
+        try:
+            cached_summary(body, tier, cfg)
+        except (SpeechdError, urllib.error.URLError, OSError, ValueError) as exc:
+            log(f"background {tier} summary failed: {exc}")
+            return
 
 
 def synth(url: str, text: str, voice: str, timeout: float = 120.0) -> bytes:
@@ -446,8 +587,12 @@ class Speaker:
             self._fd = None
 
 
-def speak_text(text: str, cfg: dict, record_pid: bool = True) -> int:
+def speak_text(
+    text: str, cfg: dict, tier: str = "none", record_pid: bool = True
+) -> int:
     global _active
+    if tier not in TIERS:
+        raise SpeechdError(f"unknown tier {tier!r}; expected one of {', '.join(TIERS)}")
     body = preprocess(text)
     if not body.strip():
         return 0
@@ -457,6 +602,24 @@ def speak_text(text: str, cfg: dict, record_pid: bool = True) -> int:
     if len(body) > limit:
         body = truncate(body, limit)
         notify(f"Selection truncated to {limit} characters")
+
+    if tier != "none":
+        min_chars = int(cfg["limits"].get("min_summary_chars", 800))
+        if len(body) < min_chars:
+            log(f"selection under {min_chars} chars; reading verbatim")
+        else:
+            try:
+                body = cached_summary(body, tier, cfg)
+            except (SpeechdError, urllib.error.URLError, OSError, ValueError) as exc:
+                log(f"{tier} summary failed: {exc}; reading verbatim")
+                notify(f"summarizer failed: {exc}; reading verbatim")
+    else:
+        # Warm both tiers while the verbatim read plays. Only for tier "none":
+        # a tier press must not queue behind a precompute on the model's single
+        # slot, nor ask for the same tier twice.
+        threading.Thread(
+            target=precompute_tiers, args=(body, cfg), daemon=True
+        ).start()
 
     chunks = split_chunks(body)
     if not chunks:
@@ -542,19 +705,10 @@ def _speak_via_server(chunks: list[str], cfg: dict, state: Playback) -> int:
 
 def status_report(cfg: dict) -> tuple[bool, str]:
     piper_ok, piper_detail = check_piper(cfg)
-    llama_url = (cfg["backends"].get("llama") or "").rstrip("/")
-    if llama_url:
-        try:
-            with urllib.request.urlopen(
-                f"{llama_url}/health",
-                timeout=max(0.05, cfg["limits"]["preflight_ms"] / 1000),
-            ) as resp:
-                llama_ok = resp.status == 200
-        except (urllib.error.URLError, OSError, ValueError):
-            llama_ok = False
-        llama_detail = llama_url
-    else:
-        llama_ok, llama_detail = True, "not configured"
+    llama_ok, llama_detail = check_llama(cfg)
+    if not (cfg["backends"].get("llama") or "").strip():
+        # Unconfigured summarizer is not a failure; status reports it as such.
+        llama_ok = True
     healthy = piper_ok and llama_ok
     lines = [
         f"piper   {'OK' if piper_ok else 'DOWN'}  {piper_detail}",
@@ -607,9 +761,10 @@ def make_handler(cfg: dict):
             text = body.get("text")
             if text is None:
                 text = read_selection()
+            tier = str(body.get("tier") or "none")
             try:
                 # The serve process must not own speak.pid (see Speaker).
-                rc = speak_text(str(text), cfg, record_pid=False)
+                rc = speak_text(str(text), cfg, tier=tier, record_pid=False)
             except Cancelled:
                 self._send(200, {"ok": False, "cancelled": True})
                 return
@@ -641,9 +796,23 @@ def serve(cfg: dict) -> int:
 # --- CLI -------------------------------------------------------------------
 
 
-def cmd_speak(cfg: dict) -> int:
+def cmd_speak(cfg: dict, args: list[str]) -> int:
+    tier = "none"
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--tier":
+            if i + 1 >= len(args):
+                raise SpeechdError("--tier needs a value")
+            tier = args[i + 1]
+            i += 2
+        elif arg.startswith("--tier="):
+            tier = arg.split("=", 1)[1]
+            i += 1
+        else:
+            raise SpeechdError(f"unknown argument for speak: {arg}")
     text = read_selection()
-    return speak_text(text, cfg)
+    return speak_text(text, cfg, tier=tier)
 
 
 def cmd_stop(cfg: dict) -> int:
@@ -677,7 +846,7 @@ def main(argv: list[str]) -> int:
         if command == "speak":
             if "--stop" in rest:
                 return cmd_stop(cfg)
-            return cmd_speak(cfg)
+            return cmd_speak(cfg, rest)
         if command == "stop":
             return cmd_stop(cfg)
         if command == "status":
@@ -693,8 +862,14 @@ def main(argv: list[str]) -> int:
             for chunk in split_chunks(sys.stdin.read()):
                 print(chunk)
             return 0
+        if command == "summarize":
+            tier = rest[0] if rest else "brief"
+            if tier not in TIERS or tier == "none":
+                raise SpeechdError("usage: speechd summarize <medium|brief>")
+            print(cached_summary(preprocess(sys.stdin.read()), tier, cfg))
+            return 0
         print(
-            "usage: speechd <speak|stop|status|serve|preprocess|chunks>",
+            "usage: speechd <speak|stop|status|serve|summarize|preprocess|chunks>",
             file=sys.stderr,
         )
         return 2

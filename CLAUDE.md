@@ -119,6 +119,24 @@ kanata owns `a s d f / j k l ;` only.
   `~/.local/share/uv/tools/piper-tts/bin/python -m piper.download_voices <voice> --data-dir ~/.local/share/piper`.
   Default voice is `en_US-ryan-high`, set in speechd's config; read-aloud is
   English only.
+- **Summarization tiers:** `speechd speak --tier medium|brief` (bound to
+  `Super+Alt+R` and `Super+Alt+Shift+R`) asks the resident llama-server for a
+  summary before speaking; `none` (plain `Super+R`) is verbatim. Selections
+  under ~800 chars (`limits.min_summary_chars`) are read verbatim regardless of
+  tier. Summaries are cached by content hash under `~/.cache/speechd/summaries`,
+  and every verbatim read warms both tiers in the background so reaching for a
+  shorter version is instant. Prompts and `max_tokens` live under `tiers` in
+  `speechd/.config/speechd/config.json`. If the model server is down the read
+  falls back to the source text with a notification. `POST /speak` accepts
+  `{"text": ..., "tier": "brief"}`.
+- **llama-server:** `systemd/.config/systemd/user/llama-server.service` serves
+  Gemma 4 E2B q4_0 (Google's QAT GGUF) through llama.cpp Vulkan on port 8091
+  (8080 is taken on this host), thinking off, `--cache-ram 512`, `Restart=always`.
+  The binaries live in `~/.local/share/llama.cpp/releases/llama-b13267`
+  (GitHub release tarball) and the GGUF in
+  `~/.local/share/models/gemma-4-E2B/` — both untracked; bump the unit paths when
+  updating either. Measured on this machine (slice 0 spike): pp512 ~2540 t/s,
+  tg128 ~41 t/s; brief first-audio ~3.4 s, medium ~9.3 s.
 - Tests: `bash tests/speechd.sh`. `tests/` is a plain directory, not a stow
   package.
 - **Dictation:** `bin/.local/bin/dictation.sh` maps Hyprland key events to
