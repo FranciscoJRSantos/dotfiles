@@ -199,11 +199,11 @@ hl.bind("PRINT", hl.dsp.exec_cmd(ipc .. "screenshot-region"))
 hl.bind(mainMod .. " + PRINT", hl.dsp.exec_cmd(ipc .. "screenshot-fullscreen"))
 hl.bind(mainMod .. " + A", hl.dsp.exec_cmd(ipc .. "panel-toggle control-center"))
 hl.bind(mainMod .. " + V", hl.dsp.exec_cmd(ipc .. "panel-toggle clipboard"))
--- Read the PRIMARY selection (or clipboard) aloud with Piper. Absolute path
--- because ~/.local/bin is not guaranteed to be on Hyprland's PATH.
-hl.bind(mainMod .. " + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/read-selection.sh"))
+-- Read the PRIMARY selection (or clipboard) aloud through the speechd gateway.
+-- Absolute path because ~/.local/bin is not guaranteed to be on Hyprland's PATH.
+hl.bind(mainMod .. " + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd speak"))
 -- Stop the read that is currently playing.
-hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/read-selection.sh --stop"))
+hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd stop"))
 
 -- Dictation (hyprwhspr): press starts recording, release stops. Escape discards
 -- an accidental recording without transcribing. Absolute path because

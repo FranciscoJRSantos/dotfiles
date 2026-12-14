@@ -1,0 +1,14 @@
+[Unit]
+Description=speechd local speech gateway (read-aloud contract; HTTP :5005)
+After=pipewire.service
+Wants=piper-tts.service
+
+[Service]
+ExecStart=%h/.local/bin/speechd serve
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""speechd — one local contract in front of read-aloud and dictation.
+
+Slice 1: verbatim read-aloud through Piper over HTTP, with the CLI as fallback.
+Summarization tiers (slice 2) and dictation control (slice 3) grow into this
+file rather than into separate scripts.
+
+Commands:
+  speak            read the PRIMARY selection (clipboard fallback) aloud
+  stop             stop the read that is playing (also: speak --stop)
+  status           health of each configured backend; exit 1 if one is down
+  serve            HTTP on 127.0.0.1:<port>: POST /speak, GET /status
+  preprocess       stdin -> stripped text (debugging and tests)
+  chunks           stdin -> one sentence-sized chunk per line (debugging and tests)
+
+Environment:
+  SPEECHD_CONFIG        config path (default $XDG_CONFIG_HOME/speechd/config.json)
+  SPEECHD_RUNTIME_DIR   pid/lock directory (default $XDG_RUNTIME_DIR/speechd)
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Self
+
+DEFAULTS = {
+    "backends": {"piper": "http://127.0.0.1:5000", "llama": ""},
+    "tts": {
+        "voice": "en_US-ryan-high",
+        "sample_rate": 22050,
+        "piper_bin": "",
+        "data_dir": "",
+    },
+    "limits": {"max_chars": 20000, "preflight_ms": 200, "chunk_pause_ms": 200},
+    "http": {"host": "127.0.0.1", "port": 5005},
+}
+
+BOX_CHARS = re.compile(r"[─━│┃┌┏┐┓└┗┘┛├┣┤┫┬┳┴┻┼╋╭╮╯╰▏▕]")
+ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z@~]")
+ANSI_OSC = re.compile(r"\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)")
+
+class SpeechdError(Exception):
+    """A user-visible failure; the message is shown in a notification."""
+
+
+class Cancelled(Exception):
+    """The read was stopped on purpose; not an error and not notified."""
+
+
+def _child_pids() -> list[int]:
+    """Direct children of this process, read from /proc (safe in a signal handler
+    and after a Popen whose handle the signal arrived before we could store)."""
+    me = os.getpid()
+    found: list[int] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = Path(f"/proc/{entry}/stat").read_text()
+        except OSError:
+            continue
+        rest = stat.rsplit(")", 1)[-1].split()
+        if len(rest) >= 2 and int(rest[1]) == me:
+            found.append(int(entry))
+    return found
+
+
+def terminate_children() -> None:
+    for pid in _child_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+class Playback:
+    """One read's cancellation state; a new read cancels the previous one."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        terminate_children()
+
+    def check(self) -> None:
+        if self.cancelled:
+            raise Cancelled
+
+
+_active: Playback | None = None
+
+
+def cancel_active() -> None:
+    if _active is not None:
+        _active.cancel()
+
+
+def _on_signal(signum, frame) -> None:
+    cancel_active()
+    terminate_children()
+    raise SystemExit(130)
+
+
+def log(message: str) -> None:
+    print(f"speechd: {message}", file=sys.stderr, flush=True)
+
+
+def notify(message: str, title: str = "Read aloud") -> None:
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "speechd", title, message],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+# --- pure text handling ----------------------------------------------------
+
+
+def preprocess(text: str) -> str:
+    """Strip terminal and markdown noise so Piper never reads syntax aloud."""
+    out: list[str] = []
+    fenced = False
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        line = ANSI_CSI.sub("", line)
+        line = ANSI_OSC.sub("", line)
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
+        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = line.replace("`", "")
+        line = line.replace("**", "").replace("__", "").replace("~~", "").replace("*", "")
+        line = re.sub(r"^\s*#+\s*", "", line)
+        line = re.sub(r"^\s*>\s?", "", line)
+        line = re.sub(r"^\s*(?:[-+]|\d+\.)\s+", "", line)
+        line = re.sub(r"^\s*[-_]{3,}\s*$", "", line)
+        line = line.replace("|", " ")
+        line = BOX_CHARS.sub("", line)
+        line = re.sub(r"\s{2,}", " ", line)
+        line = line.strip()
+        if line:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _fold(text: str, width: int) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        if not current:
+            current = word
+        elif len(current) + 1 + len(word) <= width:
+            current += " " + word
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def split_chunks(text: str, width: int = 200) -> list[str]:
+    """Sentence-sized chunks so playback starts after the first one is synthesized."""
+    chunks: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
+        sentence = sentence.strip()
+        if sentence:
+            chunks.extend(_fold(sentence, width))
+    return chunks
+
+
+def truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    return cut[:space] if space > limit // 2 else cut
+
+
+# --- config and runtime paths ----------------------------------------------
+
+
+def load_config() -> dict:
+    path = os.environ.get("SPEECHD_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+        "speechd",
+        "config.json",
+    )
+    cfg = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        log(f"config {path} not found, using defaults")
+        return cfg
+    except (OSError, json.JSONDecodeError) as exc:
+        log(f"config {path} unreadable ({exc}), using defaults")
+        return cfg
+    for section, values in data.items():
+        if isinstance(values, dict) and isinstance(cfg.get(section), dict):
+            cfg[section].update(values)
+        else:
+            cfg[section] = values
+    return cfg
+
+
+def runtime_dir() -> Path:
+    override = os.environ.get("SPEECHD_RUNTIME_DIR")
+    if override:
+        path = Path(override)
+    elif os.environ.get("XDG_RUNTIME_DIR"):
+        path = Path(os.environ["XDG_RUNTIME_DIR"]) / "speechd"
+    else:
+        path = Path(tempfile.gettempdir()) / f"speechd-{os.getuid()}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+# --- backends --------------------------------------------------------------
+
+
+def check_piper(cfg: dict) -> tuple[bool, str]:
+    url = (cfg["backends"].get("piper") or "").rstrip("/")
+    if not url:
+        return False, "not configured"
+    timeout = max(0.05, cfg["limits"]["preflight_ms"] / 1000)
+    try:
+        with urllib.request.urlopen(f"{url}/info", timeout=timeout) as resp:
+            ok = resp.status == 200
+            return ok, f"{url} ({'ok' if ok else 'HTTP ' + str(resp.status)})"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return False, f"{url} unreachable ({reason})"
+
+
+def synth(url: str, text: str, voice: str, timeout: float = 120.0) -> bytes:
+    request = urllib.request.Request(
+        f"{url.rstrip('/')}/synthesize",
+        data=json.dumps({"text": text, "voice": voice}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
+        wav = resp.read()
+    if not wav:
+        raise SpeechdError("empty audio from piper")
+    return wav
+
+
+def find_piper(cfg: dict) -> str | None:
+    configured = cfg["tts"].get("piper_bin") or ""
+    if configured:
+        return configured if os.access(configured, os.X_OK) else None
+    local = os.path.expanduser("~/.local/bin/piper")
+    if os.access(local, os.X_OK):
+        return local
+    return shutil.which("piper")
+
+
+def require_player() -> None:
+    if shutil.which("paplay"):
+        return
+    raise SpeechdError(
+        "speechd: paplay not found (install: sudo dnf install pulseaudio-utils)"
+    )
+
+
+def play_file(path: str, state: Playback) -> None:
+    proc = subprocess.Popen(["paplay", path])
+    rc = proc.wait()
+    state.check()
+    if rc != 0:
+        raise SpeechdError(f"paplay exited with status {rc}")
+
+
+def speak_cli(text: str, cfg: dict, state: Playback) -> int:
+    """Fallback when the Piper HTTP server is down: one piper load (~3 s)."""
+    piper = find_piper(cfg)
+    if piper is None:
+        raise SpeechdError("speechd: piper not found (install: uv tool install piper-tts)")
+    tts = cfg["tts"]
+    data_dir = tts.get("data_dir") or os.path.expanduser("~/.local/share/piper")
+    cmd = [
+        piper,
+        "--model",
+        tts["voice"],
+        "--data-dir",
+        data_dir,
+        "--output-raw",
+    ]
+    piper_proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    player = subprocess.Popen(
+        [
+            "paplay",
+            "--raw",
+            f"--rate={tts['sample_rate']}",
+            "--format=s16le",
+            "--channels=1",
+        ],
+        stdin=piper_proc.stdout,
+    )
+    assert piper_proc.stdin is not None
+    try:
+        piper_proc.stdin.write(text.encode("utf-8"))
+        piper_proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    rc = player.wait()
+    piper_proc.wait()
+    state.check()
+    if rc != 0:
+        raise SpeechdError(f"paplay exited with status {rc}")
+    return 0
+
+
+# --- selection and the speaker ---------------------------------------------
+
+
+def _wl_paste(args: list[str]) -> str:
+    if not shutil.which("wl-paste"):
+        return ""
+    result = subprocess.run(
+        ["wl-paste", *args], capture_output=True, text=True, check=False
+    )
+    return result.stdout if result.returncode == 0 else ""
+
+
+def read_selection() -> str:
+    text = _wl_paste(["--primary", "--no-newline"])
+    if not text.strip():
+        text = _wl_paste(["--no-newline"])
+    return text
+
+
+def pid_file(rt: Path) -> Path:
+    return rt / "speak.pid"
+
+
+def lock_file(rt: Path) -> Path:
+    return rt / "speak.lock"
+
+
+def _is_speechd(pid: int) -> bool:
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(
+            "utf-8", "replace"
+        )
+    except OSError:
+        return False
+    return "speechd" in cmdline
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_running(rt: Path, wait_s: float = 2.0) -> None:
+    path = pid_file(rt)
+    try:
+        pid = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return
+    if pid != os.getpid() and _is_speechd(pid) and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + wait_s
+        while _pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    path.unlink(missing_ok=True)
+
+
+class Speaker:
+    """One read at a time: a new press stops the old one, then takes over."""
+
+    def __init__(self, cfg: dict, record_pid: bool = True):
+        self.cfg = cfg
+        # Only a per-read process owns the pid file. The serve process must not
+        # write it: `speechd stop` would SIGTERM the daemon and systemd would
+        # restart it instead of just silencing the read.
+        self.record_pid = record_pid
+        self.rt = runtime_dir()
+        self._fd: int | None = None
+
+    def __enter__(self) -> Self:
+        stop_running(self.rt)
+        fd = os.open(lock_file(self.rt), os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + 3.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise SpeechdError("another speechd read is stuck; check speak.pid")
+                time.sleep(0.05)
+        self._fd = fd
+        if self.record_pid:
+            pid_file(self.rt).write_text(str(os.getpid()))
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.record_pid:
+            try:
+                if pid_file(self.rt).read_text().strip() == str(os.getpid()):
+                    pid_file(self.rt).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
+def speak_text(text: str, cfg: dict, record_pid: bool = True) -> int:
+    global _active
+    body = preprocess(text)
+    if not body.strip():
+        return 0
+    require_player()
+
+    limit = int(cfg["limits"]["max_chars"])
+    if len(body) > limit:
+        body = truncate(body, limit)
+        notify(f"Selection truncated to {limit} characters")
+
+    chunks = split_chunks(body)
+    if not chunks:
+        return 0
+
+    # A read started in this process replaces the one already playing in it
+    # (serve mode); a read from another process is stopped by Speaker below.
+    cancel_active()
+    state = Playback()
+    with Speaker(cfg, record_pid):
+        _active = state
+        try:
+            ok, detail = check_piper(cfg)
+            if not ok:
+                log(f"piper preflight failed: {detail}; trying the CLI fallback")
+                notify(f"piper unavailable ({detail}); using the slow fallback")
+            if ok:
+                try:
+                    return _speak_via_server(chunks, cfg, state)
+                except Cancelled:
+                    raise
+                except (SpeechdError, urllib.error.URLError, OSError) as exc:
+                    log(f"piper server failed before playing: {exc}")
+                    notify("piper server failed; finishing with the slow fallback")
+            return speak_cli("\n".join(chunks), cfg, state)
+        finally:
+            if _active is state:
+                _active = None
+
+
+def _speak_via_server(chunks: list[str], cfg: dict, state: Playback) -> int:
+    url = cfg["backends"]["piper"]
+    voice = cfg["tts"]["voice"]
+    pause = max(0, int(cfg["limits"]["chunk_pause_ms"])) / 1000
+    tmp = tempfile.mkdtemp(prefix="speechd-")
+    # One chunk synthesized ahead in a daemon thread; a stopped read must not
+    # wait for a hung synthesis, so the wait is a poll loop, not a blocking get.
+    pending: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=2)
+
+    def prefetch(index: int) -> None:
+        try:
+            pending.put(("ok", synth(url, chunks[index], voice)))
+        except Exception as exc:  # noqa: BLE001 - handed to the consumer
+            pending.put(("err", exc))
+
+    try:
+        threading.Thread(target=prefetch, args=(0,), daemon=True).start()
+        for i in range(len(chunks)):
+            while True:
+                state.check()
+                try:
+                    kind, payload = pending.get(timeout=0.2)
+                    break
+                except queue.Empty:
+                    continue
+            state.check()
+            if kind == "err":
+                log(f"synthesis failed at chunk {i + 1}: {payload}")
+                notify("piper server failed; finishing with the slow fallback")
+                return speak_cli("\n".join(chunks[i:]), cfg, state)
+            if i + 1 < len(chunks):
+                threading.Thread(target=prefetch, args=(i + 1,), daemon=True).start()
+            path = os.path.join(tmp, f"{i}.wav")
+            assert isinstance(payload, bytes)
+            with open(path, "wb") as fh:
+                fh.write(payload)
+            try:
+                play_file(path, state)
+            except Cancelled:
+                raise
+            except SpeechdError as exc:
+                # Chunks already heard must not replay: finish from chunk i on.
+                log(f"playback failed at chunk {i + 1}: {exc}")
+                notify("playback failed; finishing with the slow fallback")
+                return speak_cli("\n".join(chunks[i:]), cfg, state)
+            os.unlink(path)
+            if i + 1 < len(chunks) and pause > 0:
+                time.sleep(pause)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def status_report(cfg: dict) -> tuple[bool, str]:
+    piper_ok, piper_detail = check_piper(cfg)
+    llama_url = (cfg["backends"].get("llama") or "").rstrip("/")
+    if llama_url:
+        try:
+            with urllib.request.urlopen(
+                f"{llama_url}/health",
+                timeout=max(0.05, cfg["limits"]["preflight_ms"] / 1000),
+            ) as resp:
+                llama_ok = resp.status == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            llama_ok = False
+        llama_detail = llama_url
+    else:
+        llama_ok, llama_detail = True, "not configured"
+    healthy = piper_ok and llama_ok
+    lines = [
+        f"piper   {'OK' if piper_ok else 'DOWN'}  {piper_detail}",
+        f"llama   {'OK' if llama_ok else 'DOWN'}  {llama_detail}",
+    ]
+    return healthy, "\n".join(lines)
+
+
+# --- HTTP surface ----------------------------------------------------------
+
+
+def make_handler(cfg: dict):
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict) -> None:
+            data = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if self.path != "/status":
+                self._send(404, {"ok": False, "error": "not found"})
+                return
+            healthy, detail = status_report(cfg)
+            self._send(200, {"ok": healthy, "detail": detail})
+
+        def do_POST(self) -> None:
+            if self.path == "/stop":
+                cancel_active()
+                self._send(200, {"ok": True})
+                return
+            if self.path != "/speak":
+                self._send(404, {"ok": False, "error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > 65536:
+                self._send(400, {"ok": False, "error": "bad content length"})
+                return
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                body = json.loads(raw or b"{}")
+            except json.JSONDecodeError:
+                self._send(400, {"ok": False, "error": "invalid json"})
+                return
+            text = body.get("text")
+            if text is None:
+                text = read_selection()
+            try:
+                # The serve process must not own speak.pid (see Speaker).
+                rc = speak_text(str(text), cfg, record_pid=False)
+            except Cancelled:
+                self._send(200, {"ok": False, "cancelled": True})
+                return
+            except SpeechdError as exc:
+                self._send(502, {"ok": False, "error": str(exc)})
+                return
+            self._send(200 if rc == 0 else 502, {"ok": rc == 0})
+
+    return Handler
+
+
+def serve(cfg: dict) -> int:
+    host = cfg["http"]["host"]
+    port = int(cfg["http"]["port"])
+    try:
+        server = ThreadingHTTPServer((host, port), make_handler(cfg))
+    except OSError as exc:
+        raise SpeechdError(f"cannot listen on {host}:{port}: {exc}") from exc
+    log(f"listening on {host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+# --- CLI -------------------------------------------------------------------
+
+
+def cmd_speak(cfg: dict) -> int:
+    text = read_selection()
+    return speak_text(text, cfg)
+
+
+def cmd_stop(cfg: dict) -> int:
+    # A read owned by the serve process stops over HTTP, so the service itself
+    # survives; a read in its own CLI process stops through its pid file.
+    host = cfg["http"]["host"]
+    port = cfg["http"]["port"]
+    try:
+        request = urllib.request.Request(
+            f"http://{host}:{port}/stop", data=b"", method="POST"
+        )
+        with urllib.request.urlopen(request, timeout=0.3):
+            pass
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    stop_running(runtime_dir())
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    command = argv[0] if argv else "speak"
+    rest = argv[1:]
+    cfg = load_config()
+    if command != "serve":
+        # In serve mode SIGTERM must end the daemon (systemd owns restarting it);
+        # reads are stopped with POST /stop so the daemon keeps running.
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        if command == "speak":
+            if "--stop" in rest:
+                return cmd_stop(cfg)
+            return cmd_speak(cfg)
+        if command == "stop":
+            return cmd_stop(cfg)
+        if command == "status":
+            healthy, report = status_report(cfg)
+            print(report)
+            return 0 if healthy else 1
+        if command == "serve":
+            return serve(cfg)
+        if command == "preprocess":
+            print(preprocess(sys.stdin.read()))
+            return 0
+        if command == "chunks":
+            for chunk in split_chunks(sys.stdin.read()):
+                print(chunk)
+            return 0
+        print(
+            "usage: speechd <speak|stop|status|serve|preprocess|chunks>",
+            file=sys.stderr,
+        )
+        return 2
+    except Cancelled:
+        return 0
+    except SpeechdError as exc:
+        log(str(exc))
+        notify(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

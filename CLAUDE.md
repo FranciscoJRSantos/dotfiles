@@ -8,7 +8,7 @@ Personal dotfiles managed with **GNU Stow**. Each top-level directory is a stow 
 
 **`fedora-files` is the live branch** and the only one that is maintained. It runs Hyprland with the Noctalia shell on Fedora. `main` (Sway, Alacritty, Rofi, Waybar) and `arch-files` (Arch + Waybar/Mako/Fuzzel) are archival history of earlier setups; do not clean or update them. Removed configs stay recoverable from those branches and from earlier `fedora-files` commits.
 
-Packages on this branch: `backups`, `bin`, `doom`, `fish`, `ghostty`, `git`, `hyprland`, `hyprmoncfg`, `hyprwhspr`, `kanata`, `mise`, `noctalia`, `nvim`, `portals`, `systemd`, `vscode`.
+Packages on this branch: `backups`, `bin`, `doom`, `fish`, `ghostty`, `git`, `hyprland`, `hyprmoncfg`, `hyprwhspr`, `kanata`, `mise`, `noctalia`, `nvim`, `portals`, `speechd`, `systemd`, `vscode`.
 
 ## Stow Layout
 
@@ -94,29 +94,33 @@ kanata owns `a s d f / j k l ;` only.
 
 ## Speech
 
-- **Read-aloud:** `bin/.local/bin/read-selection.sh` speaks the PRIMARY selection
-  (clipboard as fallback) with Piper. It strips markdown, ANSI escapes, box
-  drawing and fenced code, splits the text into sentence chunks and streams them,
-  so audio starts after the first sentence instead of after the whole selection.
-  Bound to `Super+R` in `hyprland.lua` with an absolute path, because
-  `~/.local/bin` is not guaranteed on Hyprland's PATH. `Super+Shift+R` runs it
-  with `--stop`, which terminates the current read (a new read also stops the
-  previous one, so presses never stack).
+- **Read-aloud:** `speechd/.local/bin/speechd` (stow package `speechd`) speaks the
+  PRIMARY selection (clipboard as fallback) with Piper. It strips markdown, ANSI
+  escapes, box drawing and fenced code, splits the text into sentence chunks and
+  streams them, so audio starts after the first sentence instead of after the
+  whole selection. Bound to `Super+R` (`speechd speak`) and `Super+Shift+R`
+  (`speechd stop`) in `hyprland.lua` with an absolute path, because
+  `~/.local/bin` is not guaranteed on Hyprland's PATH. A new read stops the
+  previous one (`flock` + pid file), the first preflights Piper with a 200 ms
+  timeout, a 20k-character selection is truncated with a notification, chunks are
+  separated by 200 ms, and every failure raises a notification. Config lives in
+  `speechd/.config/speechd/config.json`; `speechd status` reports backend health
+  and `speechd serve` exposes `POST /speak` and `GET /status` on `127.0.0.1:5005`
+  (`speechd.service`).
 - **Piper server:** `systemd/.config/systemd/user/piper-tts.service` keeps the
-  voice model loaded, because the CLI reloads it on every run (~3s). The script
+  voice model loaded, because the CLI reloads it on every run (~3s). speechd
   POSTs to `http://127.0.0.1:5000/synthesize` and falls back to the CLI when the
   unit is down. Enable with `systemctl --user enable --now piper-tts.service`.
-- Runtime deps: `piper` (below), `paplay` (`pulseaudio-utils`), `jq`, `curl`,
-  `wl-paste` (`wl-clipboard`). A missing player or piper raises a desktop
-  notification instead of failing silently.
+- Runtime deps: `piper` (below), `paplay` (`pulseaudio-utils`), `wl-paste`
+  (`wl-clipboard`). A missing player or piper raises a desktop notification
+  instead of failing silently.
 - Install (not tracked): `uv tool install 'piper-tts[http]'`; voices live in
   `~/.local/share/piper` and are downloaded with
   `~/.local/share/uv/tools/piper-tts/bin/python -m piper.download_voices <voice> --data-dir ~/.local/share/piper`.
-  Default voice is `en_US-ryan-high`; override with `PIPER_VOICE` (the voice must
-  exist in the data dir), `PIPER_DATA_DIR` or `PIPER_URL`. Portuguese needs a
-  `pt_BR` voice; there is no language detection.
-- Tests: `bash tests/read-selection.sh`. `tests/` is a plain directory, not a
-  stow package.
+  Default voice is `en_US-ryan-high`, set in speechd's config; read-aloud is
+  English only.
+- Tests: `bash tests/speechd.sh`. `tests/` is a plain directory, not a stow
+  package.
 - **Dictation:** `bin/.local/bin/dictation.sh` maps Hyprland key events to
   `hyprwhspr record start|release|cancel`. Bound to `Super+M` press and release
   (`{ release = true }`) for push-to-talk, and `Super+Escape` to discard a

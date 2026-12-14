@@ -1,0 +1,21 @@
+{
+  "backends": {
+    "piper": "http://127.0.0.1:5000",
+    "llama": ""
+  },
+  "tts": {
+    "voice": "en_US-ryan-high",
+    "sample_rate": 22050,
+    "piper_bin": "",
+    "data_dir": ""
+  },
+  "limits": {
+    "max_chars": 20000,
+    "preflight_ms": 200,
+    "chunk_pause_ms": 200
+  },
+  "http": {
+    "host": "127.0.0.1",
+    "port": 5005
+  }
+}
