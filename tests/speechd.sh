@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for speechd/.local/bin/speechd (slice 1: verbatim read-aloud + hardening).
-# Dependency-free on purpose: bash + coreutils + curl + the python3 speechd needs.
+# Dependency-free on purpose: bash + coreutils + curl + jq + the python3 speechd needs.
 # Run: bash tests/speechd.sh
 set -uo pipefail
 
@@ -136,10 +136,11 @@ cat >"$work/stub-llama.py" <<'LLAMAPY'
 import json
 import os
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-portfile, logfile, emptyflag, lengthflag = (
-    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+portfile, logfile, emptyflag, lengthflag, delayfile, unhealthyflag = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 )
 
 
@@ -150,6 +151,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/health":
             self.send_response(404)
+            self.end_headers()
+            return
+        if os.path.exists(unhealthyflag):
+            self.send_response(503)
             self.end_headers()
             return
         body = b'{"status":"ok"}'
@@ -179,6 +184,8 @@ class Handler(BaseHTTPRequestHandler):
         }
         with open(logfile, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
+        if os.path.exists(delayfile):
+            time.sleep(float(open(delayfile, encoding="utf-8").read().strip() or 0))
         if os.path.exists(emptyflag):
             summary = ""
         elif kind == "cleanup":
@@ -190,11 +197,14 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"message": {"content": summary}, "finish_reason": finish}]
         }
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -208,7 +218,8 @@ start_llama() {
     : >"$work/out/llama.log"
     rm -f "$work/llama.port"
     python3 "$work/stub-llama.py" "$work/llama.port" "$work/out/llama.log" \
-        "$work/emptyflag" "$work/lengthflag" &
+        "$work/emptyflag" "$work/lengthflag" "$work/llamadelay" \
+        "$work/llamaunhealthy" &
     llama_pid=$!
     pids+=("$llama_pid")
     for _ in $(seq 1 50); do
@@ -247,14 +258,15 @@ free_port() {
 }
 http_port=$(free_port)
 
-write_config() { # piper_url [max_chars] [http_port] [llama_url]
+write_config() { # piper_url [max_chars] [http_port] [llama_url] [summarize_timeout_s]
     cat >"$work/config.json" <<EOF
 {
   "backends": {"piper": "$1", "llama": "${4:-}"},
   "tts": {"voice": "en_US-ryan-high", "sample_rate": 22050,
           "piper_bin": "$work/stubs/piper", "data_dir": ""},
   "limits": {"max_chars": ${2:-20000}, "preflight_ms": 200,
-             "chunk_pause_ms": 0, "min_summary_chars": 800},
+             "chunk_pause_ms": 0, "min_summary_chars": 800,
+             "summarize_timeout_s": ${5:-25}},
   "hyprwhspr": {"fifo": "$work/run/fifo", "fallback_cmd": "$work/stubs/dictation.sh"},
   "http": {"host": "127.0.0.1", "port": ${3:-$http_port}}
 }
@@ -583,6 +595,43 @@ assert_contains "replacement text was spoken" 'Replacement text.' \
 assert_contains "serve stayed up after replacement" '200' \
     "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port2/status")"
 
+# A CLI press also stops a daemon-owned read instead of stacking audio.
+reset_out
+curl -s -o /dev/null -H 'Content-Type: application/json' \
+    -d '{"text": "Daemon read to replace."}' "http://127.0.0.1:$port2/speak" &
+daemon_req=$!
+sleep 0.4
+start=$(date +%s%N)
+STUB_PRIMARY='CLI read replaces the daemon.' STUB_CLIP='' \
+    run_speechd -- speak >/dev/null 2>"$work/out/cli-stderr"
+rc=$?
+wait "$daemon_req"
+end=$(date +%s%N)
+assert_eq "CLI speak stops a daemon-owned read and exits 0" '0' "$rc"
+assert_eq "CLI speak is not blocked by the daemon read" 'yes' \
+    "$( (( (end - start) / 1000000 < 1500 )) && echo yes || echo no )"
+assert_contains "the CLI replacement text was spoken" 'CLI read replaces the daemon.' \
+    "$(cat "$work/out/piper.texts")"
+assert_eq "CLI speak logs no stuck read" 'none' \
+    "$(grep -i stuck "$work/out/cli-stderr" 2>/dev/null || echo none)"
+
+# Three concurrent POST /speak calls leave one active read and cancel the rest
+# without logging a stuck-read error.
+reset_out
+concurrent_pids=()
+for i in 1 2 3; do
+    curl -s -o "$work/out/concurrent-$i.body" -H 'Content-Type: application/json' \
+        -d "{\"text\": \"Concurrent read $i.\"}" "http://127.0.0.1:$port2/speak" &
+    concurrent_pids+=("$!")
+done
+for cpid in "${concurrent_pids[@]}"; do wait "$cpid"; done
+assert_eq "three concurrent /speak calls have one active read" '1' \
+    "$(grep -l '"ok": true' "$work/out"/concurrent-*.body | wc -l | tr -d ' ')"
+assert_eq "three concurrent /speak calls cancel the rest" '2' \
+    "$(grep -l '"cancelled": true' "$work/out"/concurrent-*.body | wc -l | tr -d ' ')"
+assert_eq "three concurrent /speak calls log no stuck read" 'none' \
+    "$(grep -i stuck "$work/serve2.log" 2>/dev/null || echo none)"
+
 kill "$serve2" 2>/dev/null
 wait "$serve2" 2>/dev/null
 write_config "http://127.0.0.1:$piper_port"
@@ -674,6 +723,42 @@ assert_contains "summarizer failure is notified" 'summarizer failed' \
     "$(cat "$work/out/notify" 2>/dev/null)"
 assert_contains "summarizer failure falls back to the source text" 'Unique words for the summarizer' \
     "$(cat "$work/out/piper.texts")"
+
+# A hung summarizer is bounded by the configured timeout and falls back.
+reset_out
+rm -f "$work/out/llama.log"
+printf '5\n' >"$work/llamadelay"
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" \
+    "http://127.0.0.1:$llama_port" 1
+slow_text=$(printf 'Slow model words for the timeout case only here. %.0s' {1..20})
+start=$(date +%s%N)
+STUB_PRIMARY="$slow_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+rc=$?
+end=$(date +%s%N)
+rm -f "$work/llamadelay"
+write_config "http://127.0.0.1:$piper_port" 20000 "$http_port" "http://127.0.0.1:$llama_port"
+assert_eq "hung summarizer still reads aloud" '0' "$rc"
+assert_eq "hung summarizer returns within the configured timeout" 'yes' \
+    "$( (( (end - start) / 1000000 < 2500 )) && echo yes || echo no )"
+assert_contains "hung summarizer is notified" 'summarizer failed' \
+    "$(cat "$work/out/notify" 2>/dev/null)"
+assert_contains "hung summarizer falls back to the source text" 'Slow model words' \
+    "$(cat "$work/out/piper.texts")"
+
+# An unhealthy llama-server is caught by the health preflight before the call.
+reset_out
+rm -f "$work/out/llama.log"
+: >"$work/llamaunhealthy"
+unhealthy_text=$(printf 'Preflight words for the unhealthy model case only. %.0s' {1..20})
+STUB_PRIMARY="$unhealthy_text" STUB_CLIP='' run_speechd -- speak --tier brief >/dev/null 2>&1
+rc=$?
+rm -f "$work/llamaunhealthy"
+assert_eq "unhealthy summarizer still reads aloud" '0' "$rc"
+assert_contains "unhealthy summarizer is notified" 'summarizer failed' \
+    "$(cat "$work/out/notify" 2>/dev/null)"
+assert_contains "unhealthy summarizer falls back to the source text" 'Preflight words' \
+    "$(cat "$work/out/piper.texts")"
+assert_eq "unhealthy summarizer is never called" '0' "$(llama_count brief)"
 
 # HTTP callers can pick a tier too.
 reset_out

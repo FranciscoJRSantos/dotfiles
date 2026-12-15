@@ -23,7 +23,8 @@
     "max_chars": 20000,
     "preflight_ms": 200,
     "chunk_pause_ms": 200,
-    "min_summary_chars": 800
+    "min_summary_chars": 800,
+    "summarize_timeout_s": 25
   },
   "http": {
     "host": "127.0.0.1",

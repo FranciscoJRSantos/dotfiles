@@ -70,6 +70,7 @@ DEFAULTS = {
         "preflight_ms": 200,
         "chunk_pause_ms": 200,
         "min_summary_chars": 800,
+        "summarize_timeout_s": 25,
     },
     "cleanup": {
         "prompt": (
@@ -110,10 +111,10 @@ def _child_pids() -> list[int]:
         if not entry.isdigit():
             continue
         try:
-            stat = Path(f"/proc/{entry}/stat").read_text()
+            stat_line = Path(f"/proc/{entry}/stat").read_text()
         except OSError:
             continue
-        rest = stat.rsplit(")", 1)[-1].split()
+        rest = stat_line.rsplit(")", 1)[-1].split()
         if len(rest) >= 2 and int(rest[1]) == me:
             found.append(int(entry))
     return found
@@ -143,15 +144,39 @@ class Playback:
 
 
 _active: Playback | None = None
+_active_lock = threading.Lock()
 
 
 def cancel_active() -> None:
-    if _active is not None:
-        _active.cancel()
+    with _active_lock:
+        state = _active
+    if state is not None:
+        state.cancel()
+
+
+def begin_playback() -> Playback:
+    global _active
+    state = Playback()
+    with _active_lock:
+        previous = _active
+        _active = state
+    if previous is not None:
+        previous.cancel()
+    return state
+
+
+def finish_playback(state: Playback) -> None:
+    global _active
+    with _active_lock:
+        if _active is state:
+            _active = None
 
 
 def _on_signal(signum, frame) -> None:
-    cancel_active()
+    # Signal handlers run in the main thread, possibly while it holds the lock.
+    state = _active
+    if state is not None:
+        state.cancel()
     terminate_children()
     raise SystemExit(130)
 
@@ -370,7 +395,8 @@ def summarize(body: str, tier: str, cfg: dict) -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=120) as resp:
+    timeout = float(cfg["limits"].get("summarize_timeout_s", 25))
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
         data = json.loads(resp.read())
     text = ""
     if isinstance(data, dict):
@@ -391,6 +417,9 @@ def cached_summary(body: str, tier: str, cfg: dict) -> str:
     hit = cache_get(body, tier)
     if hit is not None:
         return hit
+    ok, detail = check_llama(cfg)
+    if not ok:
+        raise SpeechdError(f"summarizer unavailable ({detail})")
     summary = summarize(body, tier, cfg)
     cache_put(body, tier, summary)
     return summary
@@ -452,7 +481,7 @@ def dictate(cfg: dict, action: str, lang: str | None = None) -> int:
         # hyprwhspr's own writers retry ENXIO briefly while the daemon reopens
         # the FIFO; the no-reader window is short, so a few retries avoid the
         # ~0.3 s CLI boot this path exists to skip.
-        for _ in range(3):
+        for attempt in range(3):
             try:
                 # O_NONBLOCK: opening a FIFO with no reader would block forever.
                 fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
@@ -463,7 +492,8 @@ def dictate(cfg: dict, action: str, lang: str | None = None) -> int:
                 return 0
             except OSError as exc:
                 last_exc = exc
-                time.sleep(0.05)
+                if attempt < 2:
+                    time.sleep(0.05)
         log(f"control FIFO {fifo} unusable ({last_exc}); falling back to the CLI")
     fallback = dictation_fallback_cmd(cfg)
     if not os.access(fallback, os.X_OK):
@@ -679,28 +709,40 @@ def stop_running(rt: Path, wait_s: float = 2.0) -> None:
 class Speaker:
     """One read at a time: a new press stops the old one, then takes over."""
 
-    def __init__(self, cfg: dict, record_pid: bool = True):
+    def __init__(
+        self, cfg: dict, record_pid: bool = True, state: Playback | None = None
+    ):
         self.cfg = cfg
         # Only a per-read process owns the pid file. The serve process must not
         # write it: `speechd stop` would SIGTERM the daemon and systemd would
         # restart it instead of just silencing the read.
         self.record_pid = record_pid
+        self.state = state
         self.rt = runtime_dir()
         self._fd: int | None = None
 
     def __enter__(self) -> Self:
+        if self.state is not None:
+            self.state.check()
         stop_running(self.rt)
         fd = os.open(lock_file(self.rt), os.O_CREAT | os.O_RDWR, 0o600)
         deadline = time.monotonic() + 3.0
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(fd)
-                    raise SpeechdError("another speechd read is stuck; check speak.pid")
-                time.sleep(0.05)
+        try:
+            while True:
+                if self.state is not None:
+                    self.state.check()
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SpeechdError(
+                            "another speechd read is stuck; check speak.pid"
+                        )
+                    time.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
         self._fd = fd
         if self.record_pid:
             pid_file(self.rt).write_text(str(os.getpid()))
@@ -758,11 +800,13 @@ def speak_text(
 
     # A read started in this process replaces the one already playing in it
     # (serve mode); a read from another process is stopped by Speaker below.
-    cancel_active()
-    state = Playback()
-    with Speaker(cfg, record_pid):
-        _active = state
-        try:
+    # Register before contending for the Speaker lock so a newer press can
+    # cancel this read while it waits; re-check once the lock is granted.
+    state = begin_playback()
+    try:
+        state.check()
+        with Speaker(cfg, record_pid, state):
+            state.check()
             ok, detail = check_piper(cfg)
             if not ok:
                 log(f"piper preflight failed: {detail}; trying the CLI fallback")
@@ -776,9 +820,8 @@ def speak_text(
                     log(f"piper server failed before playing: {exc}")
                     notify("piper server failed; finishing with the slow fallback")
             return speak_cli("\n".join(chunks), cfg, state)
-        finally:
-            if _active is state:
-                _active = None
+    finally:
+        finish_playback(state)
 
 
 def _speak_via_server(chunks: list[str], cfg: dict, state: Playback) -> int:
@@ -960,6 +1003,21 @@ def serve(cfg: dict) -> int:
 # --- CLI -------------------------------------------------------------------
 
 
+def request_daemon_stop(cfg: dict) -> None:
+    # A read owned by the serve process stops over HTTP, so the service itself
+    # survives; a dead daemon is ignored and the pid-file path handles CLI reads.
+    host = cfg["http"]["host"]
+    port = cfg["http"]["port"]
+    try:
+        request = urllib.request.Request(
+            f"http://{host}:{port}/stop", data=b"", method="POST"
+        )
+        with urllib.request.urlopen(request, timeout=0.3):
+            pass
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+
+
 def cmd_speak(cfg: dict, args: list[str]) -> int:
     tier = "none"
     i = 0
@@ -975,23 +1033,13 @@ def cmd_speak(cfg: dict, args: list[str]) -> int:
             i += 1
         else:
             raise SpeechdError(f"unknown argument for speak: {arg}")
+    request_daemon_stop(cfg)
     text = read_selection()
     return speak_text(text, cfg, tier=tier)
 
 
 def cmd_stop(cfg: dict) -> int:
-    # A read owned by the serve process stops over HTTP, so the service itself
-    # survives; a read in its own CLI process stops through its pid file.
-    host = cfg["http"]["host"]
-    port = cfg["http"]["port"]
-    try:
-        request = urllib.request.Request(
-            f"http://{host}:{port}/stop", data=b"", method="POST"
-        )
-        with urllib.request.urlopen(request, timeout=0.3):
-            pass
-    except (urllib.error.URLError, OSError, ValueError):
-        pass
+    request_daemon_stop(cfg)
     stop_running(runtime_dir())
     return 0
 
