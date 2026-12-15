@@ -209,12 +209,10 @@ hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local
 hl.bind(mainMod .. " + ALT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd speak --tier medium"))
 hl.bind(mainMod .. " + ALT + SHIFT + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd speak --tier brief"))
 
--- Dictation goes through the speechd gateway, which writes hyprwhspr's control
--- FIFO and falls back to dictation.sh. Super+M forces English, Super+Alt+M
--- forces Portuguese (auto-detection costs 2-3 s per utterance). Absolute path
--- because ~/.local/bin is not guaranteed on Hyprland's exec PATH.
-hl.bind(mainMod .. " + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd dictate start"))
-hl.bind(mainMod .. " + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd dictate release"), { release = true })
+-- Super+M is left free for Hex dictation. Portuguese dictation still goes
+-- through the speechd gateway on Super+Alt+M, which writes hyprwhspr's control
+-- FIFO and falls back to dictation.sh (auto-detection costs 2-3 s per utterance).
+-- Absolute path because ~/.local/bin is not guaranteed on Hyprland's exec PATH.
 hl.bind(mainMod .. " + ALT + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd dictate start --lang pt"))
 hl.bind(mainMod .. " + ALT + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd dictate release"), { release = true })
 hl.bind(mainMod .. " + ESCAPE", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/speechd dictate cancel"))
