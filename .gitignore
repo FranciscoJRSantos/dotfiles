@@ -15,3 +15,7 @@ noctalia/.config/noctalia/templates/
 # "ghostty" templates); they are regenerated whenever the scheme changes
 doom/.config/doom/themes/noctalia-theme.el
 ghostty/.config/ghostty/themes/noctalia
+
+# Python bytecode
+__pycache__/
+*.pyc

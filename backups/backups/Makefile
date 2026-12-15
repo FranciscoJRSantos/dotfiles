@@ -44,8 +44,15 @@ CRED_DIR    ?= $(HOME)/.config/credstore.encrypted
 init:
 	$(RESTIC) init
 
+# restic exits 3 when it saved the snapshot but could not read some files (a root-owned
+# file left by a container, say). Unattended runs pass PARTIAL_OK=1 so one unreadable
+# file does not stop `prune` from running; interactive runs stay strict.
 backup:
-	$(RESTIC) backup $(BACKUP_PATH) --exclude-caches --exclude-file=$(EXCLUDES)
+	@$(RESTIC) backup $(BACKUP_PATH) --exclude-caches --exclude-file=$(EXCLUDES) || \
+	{ rc=$$?; \
+	  if [ $$rc -eq 3 ] && [ "$(PARTIAL_OK)" = 1 ]; then \
+	      echo "restic: snapshot saved, some files unreadable (exit 3); continuing to prune" >&2; \
+	  else exit $$rc; fi; }
 
 # A real-time window, not keep-daily/weekly: those count periods that HAVE snapshots, so manual runs stretch them over months.
 prune:

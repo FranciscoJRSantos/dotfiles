@@ -13,4 +13,6 @@ export RESTIC_REPOSITORY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY RESTIC_PASSWORD
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # make stops at the first failure, so a failed backup never reaches prune.
-exec make -C "$here" backup prune RESTIC=restic
+# PARTIAL_OK lets restic exit 3 (snapshot saved, some files unreadable) through to
+# prune, so one root-owned file cannot restart-loop the service and stall retention.
+exec make -C "$here" backup prune RESTIC=restic PARTIAL_OK=1

@@ -1,0 +1,17 @@
+#!/bin/sh
+# PAM gate for pam_fprintd: exit 0 when the laptop lid is open (or there is no
+# lid), 1 when any lid is closed or its state cannot be read. A closed lid means
+# the reader is unreachable, so system-auth skips the fingerprint prompt and
+# asks for the password straight away instead of waiting ~30 s for a finger.
+# Installed to /usr/local/libexec/lid-open by install.sh; the optional argument
+# (ACPI lid directory) exists for tests only.
+dir=${1:-/proc/acpi/button/lid}
+
+set -- "$dir"/*/state
+[ -e "$1" ] || exit 0
+
+for f in "$@"; do
+    read -r _ state <"$f" || exit 1
+    [ "$state" = open ] || exit 1
+done
+exit 0

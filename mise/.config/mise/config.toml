@@ -3,7 +3,7 @@
 #
 # dnf keeps what the session or shell needs before mise loads, or what
 # Hyprland/systemd launch: fd, rg, fzf, zoxide, direnv, jq, bat, yazi, kanata,
-# docker, restic, stow, op. uv tools stay for apps (piper-tts, personal-agents).
+# docker, restic, stow, op. uv tools stay for apps (piper-tts).
 # Project-only tools (terraform, tflint) belong in that project's mise.toml.
 
 [tools]

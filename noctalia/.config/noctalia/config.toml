@@ -39,6 +39,11 @@ behavior_order = [ "lock", "screen-off", "lock-and-suspend" ]
     enabled = true
     timeout = 630.0
 
+[lockscreen]
+# Unlock with the Goodix reader through fprintd over D-Bus. Password unlocks go
+# through the PAM service "login" (hardcoded in 5.4.1); /etc/pam.d/noctalia is unused.
+fingerprint = true
+
 [plugins]
 enabled = [ "nzlov/daily-wallpaper", "goodroot/noctwhspr" ]
 

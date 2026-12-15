@@ -8,11 +8,11 @@ Personal dotfiles managed with **GNU Stow**. Each top-level directory is a stow 
 
 **`fedora-files` is the live branch** and the only one that is maintained. It runs Hyprland with the Noctalia shell on Fedora. `main` (Sway, Alacritty, Rofi, Waybar) and `arch-files` (Arch + Waybar/Mako/Fuzzel) are archival history of earlier setups; do not clean or update them. Removed configs stay recoverable from those branches and from earlier `fedora-files` commits.
 
-Packages on this branch: `backups`, `bin`, `doom`, `fish`, `ghostty`, `git`, `hyprland`, `hyprmoncfg`, `hyprwhspr`, `kanata`, `mise`, `noctalia`, `nvim`, `portals`, `speechd`, `systemd`, `vscode`.
+Packages on this branch: `backups`, `bin`, `desktop-entries`, `doom`, `fish`, `ghostty`, `git`, `hyprland`, `hyprmoncfg`, `hyprwhspr`, `kanata`, `luciole`, `mise`, `noctalia`, `nvim`, `portals`, `speechd`, `systemd`.
 
 ## Stow Layout
 
-Each directory follows the pattern `{package}/.config/{app}/...` so that `stow -R -t $HOME {package}` creates the correct symlinks. `{app}` is the target directory name, which is not always the package name: `hyprland` maps to `.config/hypr`, `portals` to `.config/xdg-desktop-portal` and `vscode` to `.config/Code/User`. The `git/` package is an exception — it places `.gitconfig` directly in `$HOME` and the global ignore list at `.config/git/ignore` (the path Git actually reads; `~/.gitignore` is not read).
+Each directory follows the pattern `{package}/.config/{app}/...` so that `stow -R -t $HOME {package}` creates the correct symlinks. `{app}` is the target directory name, which is not always the package name: `hyprland` maps to `.config/hypr`, `portals` to `.config/xdg-desktop-portal`. The `git/` package is an exception — it places `.gitconfig` directly in `$HOME` and the global ignore list at `.config/git/ignore` (the path Git actually reads; `~/.gitignore` is not read).
 
 When adding a new config, mirror the target filesystem path inside a new top-level directory.
 
@@ -28,10 +28,10 @@ There is no setup script or package list on this branch; Fedora setup is manual.
 
 Rule: a config stays only if the live Hyprland config, the shell config, or a binary that is launched references it. Installed alone is not enough.
 
-- **Editors:** Doom Emacs (`doom/`) is the main editor and is launched by Hyprland (`emacsclient`); Neovim (`nvim/`, minimal vim.pack + mini.nvim) is `$EDITOR` for terminal and git use; VS Code (`vscode/`) is used for Jupyter notebooks.
+- **Editors:** Doom Emacs (`doom/`) is the main editor and is launched by Hyprland (`emacsclient`); Neovim (`nvim/`, minimal vim.pack + mini.nvim) is `$EDITOR` for terminal and git use.
 - **Desktop:** Hyprland (`hyprland/`) with the Noctalia v5 shell, which provides the bar, launcher, clipboard, notifications and lock screen through `noctalia msg ...`. Terminal is Ghostty (`ghostty/`). `portals/` sets the xdg-desktop-portal backends.
 - **Shell and tools:** Fish (`fish/`), `mise/` (all development tools, see below), `git/`.
-- **Theme:** Catppuccin (Mocha dark / Latte light) in Ghostty, Doom, VS Code and Noctalia.
+- **Theme:** Catppuccin (Mocha dark / Latte light) in Ghostty, Doom and Noctalia.
 
 ## Hyprland
 
@@ -47,7 +47,38 @@ Rule: a config stays only if the live Hyprland config, the shell config, or a bi
 
 - Noctalia builds its config from every `*.toml` in `~/.config/noctalia/` (tracked: `noctalia/.config/noctalia/config.toml`) and then the Settings UI's `~/.local/state/noctalia/settings.toml` on top. The state file overrides the tracked one. `~/.config/noctalia` is a directory-level symlink to the repo directory, so any `*.toml` added there is live immediately.
 - `config.toml` is a pruned baseline from `noctalia config export`. To refresh it after changing settings in the UI, re-export and drop the machine-specific tables: `lockscreen_widgets` (per-monitor pixel layout), `wallpaper` (the daily wallpaper path changes) and `location`. Check it with `noctalia config validate <file>`.
+- Fingerprint (Goodix MOC, fprintd): `[lockscreen] fingerprint = true` makes the lock screen call fprintd over D-Bus. Password unlocks use the PAM service `login` (hardcoded in Noctalia 5.4.1; `/etc/pam.d/noctalia` is never read), so anything JumpCloud appends to `/etc/pam.d/login` — its `jcprotect-prompt` Push/TOTP menu — breaks password unlock, since the lock screen can only answer a password prompt. Fingerprint unlocks never touch PAM, so they would work with that line active, but the line stays commented: the laptop is mostly used docked with the lid closed, where the reader is unreachable and a password is the only way in. `/etc/pam.d/login` (untracked host state) has `auth substack password-auth` instead of `system-auth`: `password-auth` is `system-auth` without `pam_fprintd`, so a typed password no longer waits ~30 s for a finger; account/password/session stay on `system-auth`. Re-apply if the JumpCloud agent restores `login` from `login.orig`. Noctalia is also the only polkit agent (`[shell] polkit_agent = true`); polkit, sudo, greetd and login use the reader through `system-auth`, which needs `authselect enable-feature with-fingerprint` (untracked host state). With the lid closed the reader is unreachable, so `host/fingerprint-lid/` (not a stow package; `sudo sh host/fingerprint-lid/install.sh`) installs `/usr/local/libexec/lid-open` and selects the authselect profile `custom/lid-fingerprint`: `local` plus a `pam_exec` gate that skips `pam_fprintd` when a lid is closed or unreadable. Undo with `authselect select local <features>`. Tests: `bash tests/fingerprint-lid.sh`.
 - Never track anything under `~/.local/state/noctalia/` (clipboard history, notification history, credential-migration state).
+
+## Luciole
+
+- Luciole is the file chooser behind `org.freedesktop.impl.portal.FileChooser` (see `portals/`). `~/.config/luciole/config.toml` is stowed from `luciole/` and is the base config; the Settings UI writes `~/.config/luciole/settings.toml`, which overrides it — a key changed in the UI shadows the tracked one until reset there.
+- `~/.config/luciole/colors.toml` is rendered by the Noctalia template (`[theme.templates.user.luciole]`) and is **not** tracked. Only `config.toml` is.
+- The tracked file sets `chooser_show_hidden = true` and `chooser_hidden_last = true` so the portal file chooser lists dotfiles (needed to pick files under `.agents/`) without them cluttering the top. These are chooser-only keys; `show_hidden`/`hidden_last` are the separate browser equivalents, and Ctrl+H toggles visibility per window.
+- Validate with `luciole config validate <file>`; unknown keys only warn, wrong types or values are errors.
+
+## Screen Sharing
+
+- ScreenCast goes to `xdg-desktop-portal-hyprland` (from the `lionheartp` COPR; `portals.conf` keeps `hyprland` first for `default`). Its picker is a Hyprtoolkit window with class `hyprland-share-picker`, floated, centred and sized to 720x560 by a rule in `hyprland.lua` so it never lands as a tile.
+- Chromium-family apps (Chrome, Electron, Slack) open one ScreenCast session to render their own preview and another for the capture, and xdph prompts once per session. Upstream will not batch them (xdph#11, xdph#385), so `hyprland/.config/hypr/xdph.conf` points `screencopy:custom_picker_binary` at `bin/.local/bin/share-picker-cached.sh`, which runs the picker once and replays that selection for follow-up sessions within 15 s (`SHARE_PICKER_TTL`). Cancelling is not cached. The absolute path is required: xdph `execvp`s the binary and the portal service's `PATH` has no `~/.local/bin`.
+- `xdph.conf` is read once at service start. After editing it, or after a package upgrade (systemd keeps the old, deleted binary running), restart both units: `systemctl --user restart xdg-desktop-portal-hyprland xdg-desktop-portal`.
+- Tests: `bash tests/share-picker-cache.sh`.
+
+## Light/Dark Switching
+
+Noctalia owns the mode (`[theme] mode`); switch with `noctalia msg theme-mode-set …`, never `darkman set`/`toggle` by hand. On a change Noctalia does two things:
+
+- writes `org.gnome.desktop.interface color-scheme` (`prefer-light`/`prefer-dark`) itself, which GTK and Electron apps read;
+- runs its `theme_mode_changed` hook, `darkman set $NOCTALIA_THEME_MODE`. darkman is the `org.freedesktop.impl.portal.Settings` backend (`portals/`), so portal clients (Flatpaks, libadwaita) follow `org.freedesktop.appearance color-scheme`.
+
+Do not add darkman `dark-mode.d`/`light-mode.d` hooks that touch GTK: Noctalia already covers `color-scheme`, and switching `gtk-theme` to `Adwaita-dark` makes Electron fall back to light.
+
+OpenCode Desktop (Electron) needs two things to follow the switch, both verified 2026-11-26:
+
+- **Native Wayland.** `desktop-entries/` overrides both OpenCode `.desktop` files from the RPM to add `--ozone-platform=wayland`; under XWayland it never sees the change. Re-diff against `/usr/share/applications/` when the RPM changes them; after stowing run `update-desktop-database ~/.local/share/applications`.
+- **An installed `gtk-theme`.** It must be a theme that exists and stays fixed, here `Adwaita` (`gsettings set org.gnome.desktop.interface gtk-theme Adwaita`, untracked dconf state). With the old value `Breeze`, which is not installed, Electron stays light.
+
+`~/.config/gtk-{3,4}.0/settings.ini` (untracked) still say `Breeze` and `gtk-application-prefer-dark-theme=true`; they only affect X11/XWayland GTK apps.
 
 ## Session Units
 
@@ -119,41 +150,14 @@ kanata owns `a s d f / j k l ;` only.
   `~/.local/share/uv/tools/piper-tts/bin/python -m piper.download_voices <voice> --data-dir ~/.local/share/piper`.
   Default voice is `en_US-ryan-high`, set in speechd's config; read-aloud is
   English only.
-- **Summarization tiers:** `speechd speak --tier medium|brief` (bound to
-  `Super+Alt+R` and `Super+Alt+Shift+R`) asks the resident llama-server for a
-  summary before speaking; `none` (plain `Super+R`) is verbatim. Selections
-  under ~800 chars (`limits.min_summary_chars`) are read verbatim regardless of
-  tier. Summaries are cached by content hash under `~/.cache/speechd/summaries`,
-  and every verbatim read warms both tiers in the background so reaching for a
-  shorter version is instant. Prompts and `max_tokens` live under `tiers` in
-  `speechd/.config/speechd/config.json`. If the model server is down the read
-  falls back to the source text with a notification. `POST /speak` accepts
-  `{"text": ..., "tier": "brief"}`.
-- **llama-server:** `systemd/.config/systemd/user/llama-server.service` serves
-  Gemma 4 E2B q4_0 (Google's QAT GGUF) through llama.cpp Vulkan on port 8091
-  (8080 is taken on this host), thinking off, `--cache-ram 512`, `Restart=always`.
-  The binaries live in `~/.local/share/llama.cpp/releases/llama-b13267`
-  (GitHub release tarball) and the GGUF in
-  `~/.local/share/models/gemma-4-E2B/` — both untracked; bump the unit paths when
-  updating either. Measured on this machine (slice 0 spike): pp512 ~2540 t/s,
-  tg128 ~41 t/s; brief first-audio ~3.4 s, medium ~9.3 s.
 - Tests: `bash tests/speechd.sh`. `tests/` is a plain directory, not a stow
   package.
-- **Dictation:** `speechd dictate start [--lang pt]|release|cancel` (bound to
-  `Super+M` English press/release, `Super+Alt+M` Portuguese press/release, and
-  `Super+Escape` to cancel). speechd writes the command to hyprwhspr's control
-  FIFO (`$XDG_RUNTIME_DIR/hyprwhspr/recording_control`, `start[:lang]`, `release`,
-  `cancel`) so recording starts without the ~0.3 s Python CLI boot, and falls
-  back to `bin/.local/bin/dictation.sh` when the FIFO is missing, unwritable, or has no reader. `POST /dictate`
-  takes `{"action": "start", "lang": "pt"}`. hyprwhspr runs with
-  `external_bindings = true`, so Hyprland owns the keys and the service does not
-  grab keyboards; failures raise a notification instead of failing silently.
-- **Dictation cleanup:** hyprwhspr's `post_transcription_hook` runs
-  `$HOME/.local/bin/speechd cleanup` (5 s timeout). It sends the transcript to
-  the same llama-server with the `cleanup` prompt (fillers, self-corrections,
-  lists) and prints the rewrite; `cleanup_transcript` returns the original text
-  unchanged on any failure so a broken hook never eats a dictation. Set the hook
-  to `null` to disable cleanup.
+- **Dictation:** `bin/.local/bin/dictation.sh` maps Hyprland key events to
+  `hyprwhspr record start|release|cancel`. Bound to `Super+M` press and release
+  (`{ release = true }`) for push-to-talk, and `Super+Escape` to discard a
+  recording. hyprwhspr runs with `external_bindings = true`, so Hyprland owns the
+  keys and the service does not grab keyboards; a missing CLI or a failed start
+  raises a notification instead of failing silently.
 - **hyprwhspr:** installed as a managed release under `~/.local/share/hyprwhspr`
   (not tracked; update with `hyprwhspr update`). Config is stowed from
   `hyprwhspr/.config/hyprwhspr/config.json`: whisper.cpp via pywhispercpp with the
@@ -182,8 +186,8 @@ kanata owns `a s d f / j k l ;` only.
 - `make -C ~/backups backup|prune|list|check|stats|init|restore|mount`. The default goal is the read-only `list`. `restore` writes to `~/restic-restore` and `mount` to `~/mnt/backups`, so no target writes into `~/backups` (a stow link into this repo).
 - Credentials are 1Password references inside the Makefile (`op://Private/restic-r2/{repository,access_key_id,secret_access_key,password}`); `op run --no-masking` resolves them for restic only. Nothing secret lives on disk or in this public repo. Another vault: `make OP_ITEM=op://<vault>/restic-r2 ...`.
 - `excludes.txt` drops regenerable caches, toolchains, dependency directories, the AIH DuckDB files and `*.sql*` dumps (a deliberate choice); `.git`, `.config`, `.ssh`, `Documents` and the agent databases stay. Patterns without a leading `/` match the end of any path **and any ancestor**, so a fixture under `/tmp/tmp.XXXX` is excluded whole by `**/tmp/*`.
-- `prune` keeps everything from the last 30 days, the newest snapshot and anything tagged `archive` (`--keep-within 30d --keep-last 1 --keep-tag archive`); a failed `backup` never reaches `prune`. `restic tag` gives a snapshot a new ID.
-- **Unattended daily run.** `op` needs a desktop approval a timer cannot give, so `make -C ~/backups creds` (run once, with the approval) stores the four credentials encrypted by `systemd-creds` in `~/.config/credstore.encrypted/`. `backup.timer` (12:30 daily, `Persistent`) starts `backup.service`, which loads them with `LoadCredentialEncrypted=` and runs `run-unattended.sh` (`make backup prune RESTIC=restic`); `backup-failed.service` sends a `notify-send` after four failed retries. Rerun `make creds` after rotating the R2 token or reinstalling. Manual runs with `op` still work.
+- `prune` keeps everything from the last 30 days, the newest snapshot and anything tagged `archive` (`--keep-within 30d --keep-last 1 --keep-tag archive`); a genuinely failed `backup` never reaches `prune`. Restic's exit 3 ("snapshot saved, some files unreadable") is tolerated only when `PARTIAL_OK=1`, which the unattended runner sets, so one root-owned file (a container writing into `$HOME`) cannot stall retention. The warning still goes to the journal. `restic tag` gives a snapshot a new ID.
+- **Unattended daily run.** `op` needs a desktop approval a timer cannot give, so `make -C ~/backups creds` (run once, with the approval) stores the four credentials encrypted by `systemd-creds` in `~/.config/credstore.encrypted/`. `backup.timer` (12:30 daily, `Persistent`) starts `backup.service`, which loads them with `LoadCredentialEncrypted=` and runs `run-unattended.sh` (`make backup prune RESTIC=restic PARTIAL_OK=1`); `backup-failed.service` sends a `notify-send` after four failed retries. Rerun `make creds` after rotating the R2 token or reinstalling. Manual runs with `op` still work.
 - Stow: a real `~/backups/Makefile` makes stow abort, so move it aside first, then `stow -n -v -R -t $HOME backups`.
 - Tests: `bash tests/backups.sh` runs the real recipes against a throwaway local restic repository in `/dev/shm`, never R2.
 
@@ -197,7 +201,7 @@ On a new machine, bootstrap Fisher first (`fisher.fish` itself is not in the rep
 
 `mise/.config/mise/config.toml` is the single source of truth for development tools: runtimes (node, python, rust) and dev CLIs (uv, ruff, ty, gh, glab, just, yq, shellcheck, duckdb, aws-cli, pre-commit, and sqlfluff/yamllint/diff-cover through `pipx:`). On a new machine `mise install` installs all of it; `mise up` upgrades.
 
-- **The boundary:** dnf keeps what the session or shell needs before mise loads, or what Hyprland/systemd launch (fd, rg, fzf, zoxide, direnv, jq, bat, yazi, kanata, docker, restic, stow, op). `uv tool` keeps apps, not dev tools (piper-tts, personal-agents). Project-only tools (terraform, tflint) go in that project's `mise.toml`. Never install a dev CLI with dnf, `pip install --user` or `uv tool` — that recreates the duplicates this replaced.
+- **The boundary:** dnf keeps what the session or shell needs before mise loads, or what Hyprland/systemd launch (fd, rg, fzf, zoxide, direnv, jq, bat, yazi, kanata, docker, restic, stow, op). `uv tool` keeps apps, not dev tools (piper-tts). Project-only tools (terraform, tflint) go in that project's `mise.toml`. Never install a dev CLI with dnf, `pip install --user` or `uv tool` — that recreates the duplicates this replaced.
 - `duckdb` is pinned to `1.5` to match the Python library the AIH projects use; bump both together, since a newer CLI can write a storage format the older library cannot read.
 - Ruby has no global version: projects set it with `.ruby-version` or `mise.toml` (`idiomatic_version_file_enable_tools`), and outside them the shim falls back to the system Ruby.
 - Emacs sees these tools through the mise shims, which `config.el` puts first on `exec-path`, because the daemon's `PATH` is Doom's env snapshot. A shim resolves the version for the directory it runs in.

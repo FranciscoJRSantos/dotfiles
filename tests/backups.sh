@@ -197,6 +197,24 @@ assert_eq "the runner wrote to the repository named in the credential files" '1'
 env -u CREDENTIALS_DIRECTORY bash "$pkg/run-unattended.sh" >/dev/null 2>&1
 assert_eq "the runner refuses to run outside systemd" '1' "$?"
 
+# A file restic cannot read makes it exit 3 ("snapshot saved, some files unreadable").
+# The runner must report it and still prune, otherwise the unit restart-loops and
+# retention never applies. An old snapshot proves prune actually ran afterwards.
+printf 'x' >"$home/Documents/unreadable.txt"
+chmod 000 "$home/Documents/unreadable.txt"
+RESTIC_REPOSITORY=$work/repo2 RESTIC_PASSWORD=pw2 \
+    restic backup "$home/Documents" --time '2020-01-01 00:00:00' >/dev/null 2>&1
+if CREDENTIALS_DIRECTORY=$creddir BACKUP_PATH=$home bash "$pkg/run-unattended.sh" >>"$work/make.log" 2>&1; then
+    ok "the runner tolerates restic exit 3"
+else
+    nok "the runner tolerates restic exit 3" "$(make_log_tail)"
+fi
+assert_contains "the runner says the snapshot was saved despite unreadable files" \
+    'exit 3' "$(cat "$work/make.log")"
+assert_contains "prune still ran after the partial backup" \
+    'snapshots have been removed' "$(cat "$work/make.log")"
+chmod 600 "$home/Documents/unreadable.txt"
+
 # --- summary ---------------------------------------------------------------
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

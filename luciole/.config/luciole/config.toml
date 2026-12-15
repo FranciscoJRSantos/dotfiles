@@ -1,0 +1,16 @@
+# Luciole base configuration (stow package: luciole).
+# Luciole never writes to this file; `~/.config/luciole/settings.toml` (from the
+# Settings dialog) overrides it, so a key set here is shadowed if the same key
+# was changed in the UI.
+#
+# `colors.toml` in the same directory is rendered by a Noctalia template and is
+# deliberately not tracked.
+schema_version = 1
+
+[browser]
+# File chooser (xdg-desktop-portal) windows: show dotfiles so projects under
+# hidden directories such as .agents/ can be picked, but sort them last so they
+# do not clutter the listing. Both keys are chooser-only and never affect
+# ordinary browser windows. Ctrl+H still toggles per window.
+chooser_show_hidden = true
+chooser_hidden_last = true

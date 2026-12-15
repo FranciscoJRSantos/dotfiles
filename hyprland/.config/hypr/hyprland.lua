@@ -332,13 +332,112 @@ hl.window_rule({
     name = "Picture in Picture",
     match = {
         class = "^(firefox|chromium-browser|zen|app.zen_browser.zen)$",
-        title = "^(Picture-in-Picture|Picture in Picture|Firefox|Meet)$",
+        title = "^(Picture-in-Picture|Picture in Picture|Firefox)$",
     },
     float = true,
     size = { 800, 450 },
     keep_aspect_ratio = true,
     move = "monitor_w-window_w-20 monitor_h-window_h-20",
     pin = true,
+})
+
+-- Google Meet's PiP window is titled "Meet - <meeting name or code>" (or just
+-- "Meet"), while a normal Chromium tab has " - Chromium" appended. Matching
+-- "Meet" in a static rule would also shrink the main Meet tab, and RE2 has no
+-- negative lookahead, so a Lua hook handles this variant instead.
+local function is_meet_pip(w)
+    return w ~= nil
+        and w.class == "chromium-browser"
+        and (w.title == "Meet" or w.title:match("^Meet %- ") ~= nil)
+        and not w.title:match(" %- Chromium$")
+end
+
+local meet_pip_handled, meet_pip_pending = {}, {}
+
+local function apply_meet_pip(sel, key, attempts)
+    local win = hl.get_window(sel)
+    if not is_meet_pip(win) then
+        meet_pip_pending[key] = nil
+        return
+    end
+    if not win.mapped then
+        if attempts > 0 then
+            hl.timer(function()
+                apply_meet_pip(sel, key, attempts - 1)
+            end, { timeout = 50, type = "oneshot" })
+        else
+            meet_pip_pending[key] = nil
+        end
+        return
+    end
+    local mon = win.monitor or hl.get_active_monitor()
+    if not mon then
+        meet_pip_pending[key] = nil
+        return
+    end
+    local width, height, margin = 800, 450, 20
+    local x = mon.x + mon.width - width - margin
+    local y = mon.y + mon.height - height - margin
+    local sx, sy = win.size and win.size.x or -1, win.size and win.size.y or -1
+    local ax, ay = win.at and win.at.x or -1, win.at and win.at.y or -1
+    if win.floating and win.pinned
+        and sx == width and sy == height
+        and ax == x and ay == y then
+        meet_pip_pending[key] = nil
+        meet_pip_handled[key] = true
+        return
+    end
+    -- Dispatches can silently no-op while a window is still being mapped, so
+    -- keep retrying briefly until the window reports the target state.
+    if not win.floating then
+        hl.dispatch(hl.dsp.window.float({ action = "enable", window = sel }))
+    end
+    if sx ~= width or sy ~= height then
+        hl.dispatch(hl.dsp.window.resize({ x = width, y = height, window = sel }))
+    end
+    if ax ~= x or ay ~= y then
+        hl.dispatch(hl.dsp.window.move({ x = x, y = y, window = sel }))
+    end
+    if not win.pinned then
+        hl.dispatch(hl.dsp.window.pin({ window = sel }))
+    end
+    if attempts > 0 then
+        hl.timer(function()
+            apply_meet_pip(sel, key, attempts - 1)
+        end, { timeout = 50, type = "oneshot" })
+    else
+        meet_pip_pending[key] = nil
+    end
+end
+
+local function layout_meet_pip(w)
+    if not is_meet_pip(w) then return end
+    local key = w.stable_id or w.address
+    if meet_pip_handled[key] or meet_pip_pending[key] then return end
+    meet_pip_pending[key] = true
+    apply_meet_pip("address:" .. w.address, key, 40)
+end
+
+hl.on("window.open", layout_meet_pip)
+hl.on("window.title", layout_meet_pip)
+hl.on("window.destroy", function(w)
+    if w then
+        local key = w.stable_id or w.address
+        meet_pip_handled[key] = nil
+        meet_pip_pending[key] = nil
+    end
+end)
+
+-- Share picker (xdg-desktop-portal-hyprland): a dialog, not a tile. xdph >= 1.5.0
+-- sets this class on its Hyprtoolkit picker and already asks to float, but the
+-- size and centring are ours to pin down so a picker never lands as a tile that
+-- covers the workspace behind it.
+hl.window_rule({
+    name = "Share picker",
+    match = { class = "^hyprland-share-picker$" },
+    float = true,
+    center = true,
+    size = { 720, 560 },
 })
 
 -- The first Emacs frame of the session lands on workspace 3, then the rule
