@@ -39,7 +39,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd(terminal, { workspace = "3 silent" })
     -- OpenCode Desktop also starts the background service that runs the
     -- scheduled automations (standup, reflect), so it must be up at login.
-    hl.exec_cmd("/opt/OpenCode/ai.opencode --ozone-platform=wayland", { workspace = "4 silent" })
+    hl.exec_cmd("/usr/bin/opencode", { workspace = "4 silent" })
     hl.exec_cmd("flatpak run app.zen_browser.zen", { workspace = "10 silent" })
 end)
 
