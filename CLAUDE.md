@@ -29,6 +29,7 @@ There is no setup script or package list on this branch; Fedora setup is manual.
 Rule: a config stays only if the live Hyprland config, the shell config, or a binary that is launched references it. Installed alone is not enough.
 
 - **Editors:** Doom Emacs (`doom/`) is the main editor and is launched by Hyprland (`emacsclient`); Neovim (`nvim/`, minimal vim.pack + mini.nvim) is `$EDITOR` for terminal and git use.
+- **Agent harness:** OpenCode Desktop (RPM under `/opt/OpenCode`, config in the `dotagents` repo) is autostarted by `hyprland.lua` on workspace 4; it also brings up the OpenCode service that runs the scheduled automations.
 - **Desktop:** Hyprland (`hyprland/`) with the Noctalia v5 shell, which provides the bar, launcher, clipboard, notifications and lock screen through `noctalia msg ...`. Terminal is Ghostty (`ghostty/`). `portals/` sets the xdg-desktop-portal backends.
 - **Shell and tools:** Fish (`fish/`), `mise/` (all development tools, see below), `git/`.
 - **Theme:** Catppuccin (Mocha dark / Latte light) in Ghostty, Doom and Noctalia.

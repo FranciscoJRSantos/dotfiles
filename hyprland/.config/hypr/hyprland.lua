@@ -37,6 +37,9 @@ hl.on("hyprland.start", function()
     -- from an exec token (a forked child breaks Hyprland's PID association).
     hl.exec_cmd([[bash -c 'systemctl --user start emacs.service && emacsclient -nc']])
     hl.exec_cmd(terminal, { workspace = "3 silent" })
+    -- OpenCode Desktop also starts the background service that runs the
+    -- scheduled automations (standup, reflect), so it must be up at login.
+    hl.exec_cmd("/opt/OpenCode/ai.opencode --ozone-platform=wayland", { workspace = "4 silent" })
     hl.exec_cmd("flatpak run app.zen_browser.zen", { workspace = "10 silent" })
 end)
 
