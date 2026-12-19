@@ -86,8 +86,9 @@ OpenCode Desktop (Electron) needs two things to follow the switch, both verified
 Session processes are systemd user units in `systemd/`, enabled with
 `WantedBy=hyprland-session.target` and started with the session (at boot with
 autologin, otherwise at login): `noctalia.service`, `emacs.service`,
-`nm-applet.service` and `1password.service`. `piper-tts.service` and
-`kanata.service` are the exceptions — they are background services on
+`nm-applet.service` and `1password.service`. `piper-tts.service`,
+`speechd.service`, `llama-server.service`, `kanata.service` and
+`work-index.service` are the exceptions — they are background services on
 `default.target`.
 
 This session does **not** start `xdg-desktop-autostart.target`, so entries in
