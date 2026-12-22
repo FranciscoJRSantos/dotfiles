@@ -124,6 +124,7 @@ kanata owns `a s d f / j k l ;` only.
 - Validate before restarting: `kanata --check -c ~/.config/kanata/kanata.kbd`,
   then `systemctl --user restart kanata`. A dead kanata releases the grabbed
   devices, so losing it costs the mods, not the keyboard.
+- Tests: `bash tests/kanata-config.sh`.
 
 ## Speech
 
